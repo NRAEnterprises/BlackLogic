@@ -324,6 +324,8 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c '
     pacman-key --init
     pacman-key --populate archlinux
     pacman -Sy --noconfirm
+    # Install lvm2, btrfs-progs, mkinitcpio, linux-firmware BEFORE mkinitcpio (needed for lvm2 hook and microcode)
+    pacman -S --noconfirm --needed lvm2 btrfs-progs mkinitcpio linux-firmware || exit 1
     pacman -S --noconfirm grub efibootmgr || exit 1
     [ -r /boot/vmlinuz-linux ] || { echo "Kernel not readable, reinstalling..."; pacman -S --noconfirm --overwrite \* linux linux-firmware || exit 1; }
     [ -r /boot/vmlinuz-linux ] || { echo "CRITICAL: kernel missing or unreadable."; exit 1; }
