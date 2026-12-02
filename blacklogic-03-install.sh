@@ -153,120 +153,129 @@ mkdir -p "$MOUNT_DIR/etc/pacman.d"
 printf 'Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\nServer = https://mirrors.edge.kernel.org/archlinux/$repo/os/$arch\nServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > "$MOUNT_DIR/etc/pacman.d/mirrorlist"
 
 if [ ! -f "$MOUNT_DIR/etc/os-release" ]; then
-    log "Initializing pacman..."
+    log "Bootstrapping Arch base..."
+    wget -q -O /tmp/bootstrap.tar.zst https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst || { echo "Download failed."; exit 1; }
+    tar -I zstd -xpf /tmp/bootstrap.tar.zst -C "$MOUNT_DIR" --strip-components=1 || { echo "Extract failed."; exit 1; }
+    cp /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf" 2>/dev/null || true
+    # Add BlackArch repository
     arch-chroot "$MOUNT_DIR" /bin/bash -c '
-        echo "Server = https://mirror.rackspace.com/archlinux/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
-        pacman-key --init
-        pacman-key --populate archlinux
-        pacman -Sy --noconfirm archlinux-keyring
-        pacman -Syu --noconfirm
-    ' || { echo "Base install failed."; exit 1; }
+        curl -s https://blackarch.org/strap.sh -o /tmp/strap.sh 2>/dev/null || wget -q -O /tmp/strap.sh https://blackarch.org/strap.sh
+        chmod +x /tmp/strap.sh
+        /tmp/strap.sh || echo "BlackArch strap skipped (keyring unavailable)"
+    ' 2>/dev/null || true
+fi
 
-    log "Installing core packages..."
-    # Load firmware list
-    FIRMWARE_PKGS="linux-firmware"
-    if [ -f "$STATE_FILE.firmware" ]; then
-        FIRMWARE_PKGS=$(cat "$STATE_FILE.firmware" | tr '\n' ' ')
-    fi
+# Always initialize pacman and install packages (idempotent with --needed)
+log "Initializing pacman..."
+arch-chroot "$MOUNT_DIR" /bin/bash -c '
+    pacman-key --init
+    pacman-key --populate archlinux
+    pacman -Sy --noconfirm archlinux-keyring
+' || { echo "pacman init failed."; exit 1; }
 
-    # Build package list
-    BASE_PKGS="base base-devel linux linux-lts linux-firmware $FIRMWARE_PKGS"
-    BASE_PKGS="$BASE_PKGS lvm2 btrfs-progs grub efibootmgr"
-    BASE_PKGS="$BASE_PKGS networkmanager wpa_supplicant iwd dhcpcd"
-    BASE_PKGS="$BASE_PKGS vim nano sudo zsh zram-generator"
-    BASE_PKGS="$BASE_PKGS git jq curl wget which tree file"
-    BASE_PKGS="$BASE_PKGS fastfetch plymouth"
-    BASE_PKGS="$BASE_PKGS openssh rsync"
+log "Installing core packages..."
+# Load firmware list
+FIRMWARE_PKGS="linux-firmware"
+if [ -f "$STATE_FILE.firmware" ]; then
+    FIRMWARE_PKGS=$(cat "$STATE_FILE.firmware" | tr '\n' ' ')
+fi
 
-    # Add DM if selected
-    [ -n "$DM_PACKAGE" ] && BASE_PKGS="$BASE_PKGS $DM_PACKAGE"
+# Build package list
+BASE_PKGS="base base-devel linux linux-lts linux-firmware $FIRMWARE_PKGS"
+BASE_PKGS="$BASE_PKGS lvm2 btrfs-progs grub efibootmgr"
+BASE_PKGS="$BASE_PKGS networkmanager wpa_supplicant iwd dhcpcd"
+BASE_PKGS="$BASE_PKGS vim nano sudo zsh zram-generator"
+BASE_PKGS="$BASE_PKGS git jq curl wget which tree file"
+BASE_PKGS="$BASE_PKGS fastfetch plymouth"
+BASE_PKGS="$BASE_PKGS openssh rsync"
 
-    # Add DE if selected
-    [ -n "$DE_PACKAGE" ] && BASE_PKGS="$BASE_PKGS $DE_PACKAGE"
+# Add DM if selected
+[ -n "$DM_PACKAGE" ] && BASE_PKGS="$BASE_PKGS $DM_PACKAGE"
 
-    # Server tools
-    BASE_PKGS="$BASE_PKGS nginx apache postgresql redis mongodb"
+# Add DE if selected
+[ -n "$DE_PACKAGE" ] && BASE_PKGS="$BASE_PKGS $DE_PACKAGE"
 
-    # Container/VM tools
-    BASE_PKGS="$BASE_PKGS docker podman qemu libvirt virt-manager"
+# Server tools
+BASE_PKGS="$BASE_PKGS nginx apache postgresql redis mongodb"
 
-    # Networking/security
-    BASE_PKGS="$BASE_PKGS nftables fail2ban reflector chrony"
+# Container/VM tools
+BASE_PKGS="$BASE_PKGS docker podman qemu libvirt virt-manager"
 
-    # Monitoring
-    BASE_PKGS="$BASE_PKGS htop iotop nmon glances netdata"
+# Networking/security
+BASE_PKGS="$BASE_PKGS nftables fail2ban reflector chrony"
 
-    # Hardware monitoring
-    BASE_PKGS="$BASE_PKGS smartmontools nvme-cli hdparm lm_sensors"
+# Monitoring
+BASE_PKGS="$BASE_PKGS htop iotop nmon glances netdata"
 
-    # Backup
-    BASE_PKGS="$BASE_PKGS restic borgbackup"
+# Hardware monitoring
+BASE_PKGS="$BASE_PKGS smartmontools nvme-cli hdparm lm_sensors"
 
-    # Development
-    BASE_PKGS="$BASE_PKGS python python-pip nodejs npm cargo go rust"
+# Backup
+BASE_PKGS="$BASE_PKGS restic borgbackup"
 
-    # Build tools
-    BASE_PKGS="$BASE_PKGS cmake ninja meson gcc clang make"
+# Development
+BASE_PKGS="$BASE_PKGS python python-pip nodejs npm cargo go rust"
 
-    # Editors
-    BASE_PKGS="$BASE_PKGS neovim emacs micro"
+# Build tools
+BASE_PKGS="$BASE_PKGS cmake ninja meson gcc clang make"
 
-    # Terminals
-    BASE_PKGS="$BASE_PKGS alacritty kitty wezterm"
+# Editors
+BASE_PKGS="$BASE_PKGS neovim emacs micro"
 
-    # CLI tools
-    BASE_PKGS="$BASE_PKGS ripgrep fzf bat fd tree"
+# Terminals
+BASE_PKGS="$BASE_PKGS alacritty kitty wezterm"
 
-    # Filesystem
-    BASE_PKGS="$BASE_PKGS btrfs-assistant snapper"
+# CLI tools
+BASE_PKGS="$BASE_PKGS ripgrep fzf bat fd tree"
 
-    # Launchers
-    BASE_PKGS="$BASE_PKGS rofi dmenu wofi"
+# Filesystem
+BASE_PKGS="$BASE_PKGS btrfs-assistant snapper"
 
-    # Desktop utilities
-    BASE_PKGS="$BASE_PKGS xdg-utils xdg-user-dirs"
+# Launchers
+BASE_PKGS="$BASE_PKGS rofi dmenu wofi"
 
-    # Install everything
+# Desktop utilities
+BASE_PKGS="$BASE_PKGS xdg-utils xdg-user-dirs"
+
+# Install everything (idempotent - skips already installed)
+arch-chroot "$MOUNT_DIR" /bin/bash -c "
+    pacman -S --noconfirm --needed $BASE_PKGS
+" || { echo "Package install failed."; exit 1; }
+
+log "Configuring system..."
+arch-chroot "$MOUNT_DIR" /bin/bash -c "
+    echo '$HOSTNAME' > /etc/hostname
+    ln -sf /usr/share/zoneinfo/$TIMEZONE /etc/localtime
+    hwclock --systohc 2>/dev/null || true
+    echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen
+    locale-gen
+    echo 'LANG=en_US.UTF-8' > /etc/locale.conf
+    systemctl enable NetworkManager
+    systemctl enable sshd
+    systemctl enable nftables
+    systemctl enable chronyd
+    systemctl enable fail2ban
+    systemctl enable reflector.timer
+    printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = zstd\n' > /etc/systemd/zram-generator.conf
+    printf 'activation {\n thin_pool_autoextend_threshold = 70\n thin_pool_autoextend_percent = 20\n}\n' >> /etc/lvm/lvm.conf
+    sed -i 's/^MODULES=.*/MODULES=(btrfs)/' /etc/mkinitcpio.conf
+    sed -i 's/^HOOKS=.*/HOOKS=(base udev autodetect modconf block lvm2 filesystems keyboard)/' /etc/mkinitcpio.conf
+" || { echo "Config failed."; exit 1; }
+
+# Create user
+if [ "$USERNAME" != "root" ]; then
     arch-chroot "$MOUNT_DIR" /bin/bash -c "
-        pacman -S --noconfirm --needed $BASE_PKGS
-    " || { echo "Package install failed."; exit 1; }
+        useradd -m -G wheel,audio,video,storage,network -s /usr/bin/zsh $USERNAME
+        echo '$USERNAME:blackarch' | chpasswd
+        echo '$USERNAME ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers
+    " || warn "User creation failed."
+fi
 
-    log "Configuring system..."
+# Enable display manager if selected
+if [ -n "$DM_PACKAGE" ]; then
     arch-chroot "$MOUNT_DIR" /bin/bash -c "
-        echo '$HOSTNAME' > /etc/hostname
-        ln -sf /usr/share/zoneinfo/$TIMEZONE /etc/localtime
-        hwclock --systohc 2>/dev/null || true
-        echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen
-        locale-gen
-        echo 'LANG=en_US.UTF-8' > /etc/locale.conf
-        systemctl enable NetworkManager
-        systemctl enable sshd
-        systemctl enable nftables
-        systemctl enable chronyd
-        systemctl enable fail2ban
-        systemctl enable reflector.timer
-        printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = zstd\n' > /etc/systemd/zram-generator.conf
-        printf 'activation {\n thin_pool_autoextend_threshold = 70\n thin_pool_autoextend_percent = 20\n}\n' >> /etc/lvm/lvm.conf
-        sed -i 's/^MODULES=.*/MODULES=(btrfs)/' /etc/mkinitcpio.conf
-        sed -i 's/^HOOKS=.*/HOOKS=(base udev autodetect modconf block lvm2 filesystems keyboard)/' /etc/mkinitcpio.conf
-        mkinitcpio -P
-    " || { echo "Config failed."; exit 1; }
-
-    # Create user
-    if [ "$USERNAME" != "root" ]; then
-        arch-chroot "$MOUNT_DIR" /bin/bash -c "
-            useradd -m -G wheel,audio,video,storage,network -s /usr/bin/zsh $USERNAME
-            echo '$USERNAME:blackarch' | chpasswd
-            echo '$USERNAME ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers
-        " || warn "User creation failed."
-    fi
-
-    # Enable display manager if selected
-    if [ -n "$DM_PACKAGE" ]; then
-        arch-chroot "$MOUNT_DIR" /bin/bash -c "
-            systemctl enable ${DM_PACKAGE}.service
-        " || warn "DM enable failed."
-    fi
+        systemctl enable ${DM_PACKAGE}.service
+    " || warn "DM enable failed."
 fi
 
 # Generate fstab
