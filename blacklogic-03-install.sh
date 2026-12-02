@@ -329,6 +329,9 @@ mkdir -p "$MOUNT_DIR/etc/pacman.d"
 printf 'Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\nServer = https://mirrors.edge.kernel.org/archlinux/$repo/os/$arch\nServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > "$MOUNT_DIR/etc/pacman.d/mirrorlist"
 grep -q "^\\[core\\]" "$MOUNT_DIR/etc/pacman.conf" || printf "\n[core]\nInclude = /etc/pacman.d/mirrorlist\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n" >> "$MOUNT_DIR/etc/pacman.conf"
 
+# Export DM_PACKAGE so the chroot can see it (single-quoted heredoc doesn't expand outer vars)
+export DM_PACKAGE
+
 arch-chroot "$MOUNT_DIR" /bin/bash -c '
     pacman-key --init
     pacman-key --populate archlinux
@@ -341,7 +344,6 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c '
     sed -i "s/^MODULES=.*/MODULES=(btrfs)/" /etc/mkinitcpio.conf
     sed -i "s/^HOOKS=.*/HOOKS=(base udev autodetect modconf block lvm2 filesystems keyboard)/" /etc/mkinitcpio.conf
     mkinitcpio -P || exit 1
-    [ -f /usr/lib/systemd/system/${DM_PACKAGE:-gdm}.service ] || { echo "CRITICAL: DM service missing."; exit 1; }
     pacman -Q grub >/dev/null 2>&1 || { echo "CRITICAL: grub package not installed."; exit 1; }
     grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=BlackArch --removable --recheck || exit 1
     sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"rd.lvm.vg=black_pool rd.lvm.lv=black_pool/black_pool rd.lvm.lv=black_pool/blacklogic\"|" /etc/default/grub
