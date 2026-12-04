@@ -260,8 +260,8 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c '
     PKGS_FILE=/tmp/blacklogic-pkgs.txt
     mapfile -t ALL < <(tr " " "\n" < "$PKGS_FILE" | grep -v "^$" | sort -u)
     total=${#ALL[@]}
+    echo ">>> Package list contains $total entries."
     chunk=25
-    installed=0
     failed=""
     i=0
     while [ $i -lt $total ]; do
@@ -281,7 +281,6 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c '
         if [ $ok -ne 1 ]; then
             failed="$failed ${batch[*]}"
         fi
-        installed=$((installed + ${#batch[@]}))
     done
     if [ -n "$failed" ]; then
         echo "!!! The following packages failed to install after retries:"
@@ -290,6 +289,31 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c '
     fi
     echo ">>> All $total packages installed."
 ' || { echo "Package install failed."; exit 1; }
+
+# Verification gate: confirm the critical stack is actually present.
+# A previous bug let pacman return success without installing the DE/DM/X
+# stack, producing a bootable-but-headless system. Fail loudly here so the
+# orchestrator does NOT reboot into an incomplete install.
+log "Verifying critical packages..."
+CRITICAL="linux linux-firmware lvm2 btrfs-progs grub efibootmgr mkinitcpio networkmanager $DM_PACKAGE $DE_PACKAGE xorg-server mesa"
+MISSING=""
+for pkg in $CRITICAL; do
+    [ -z "$pkg" ] && continue
+    if ! arch-chroot "$MOUNT_DIR" /bin/bash -c "pacman -Q $pkg >/dev/null 2>&1"; then
+        echo "MISSING critical package: $pkg - installing explicitly..."
+        arch-chroot "$MOUNT_DIR" /bin/bash -c "yes \"\" | pacman -S --noconfirm --needed --disable-download-timeout $pkg" 2>&1 | tail -3 || true
+    fi
+done
+for pkg in $CRITICAL; do
+    [ -z "$pkg" ] && continue
+    arch-chroot "$MOUNT_DIR" /bin/bash -c "pacman -Q $pkg >/dev/null 2>&1" || MISSING="$MISSING $pkg"
+done
+if [ -n "$MISSING" ]; then
+    echo "CRITICAL: install incomplete. Missing packages:$MISSING"
+    echo "The system will NOT be rebooted. Fix network/mirrors and re-run."
+    exit 1
+fi
+log "Critical package verification passed."
 
 log "Configuring system..."
 arch-chroot "$MOUNT_DIR" /bin/bash -c "
