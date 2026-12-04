@@ -123,7 +123,7 @@ read -r -p "Choice [1-8]: " DE_CHOICE < /dev/tty
 case "$DE_CHOICE" in
     1) DE_PACKAGE="" ;;
     2) DE_PACKAGE="xfce4 xfce4-goodies" ;;
-    3) DE_PACKAGE="plasma plasma-meta" ;;
+    3) DE_PACKAGE="plasma-meta" ;;
     4) DE_PACKAGE="gnome gnome-extra" ;;
     5) DE_PACKAGE="lxde" ;;
     6) DE_PACKAGE="i3-wm i3status i3lock" ;;
@@ -237,10 +237,49 @@ BASE_PKGS="$BASE_PKGS rofi dmenu wofi"
 # Desktop utilities
 BASE_PKGS="$BASE_PKGS xdg-utils xdg-user-dirs"
 
-# Install everything (idempotent - skips already installed)
-arch-chroot "$MOUNT_DIR" /bin/bash -c "
-    pacman -S --noconfirm --needed $BASE_PKGS
-" || { echo "Package install failed."; exit 1; }
+# Install everything in small chunks with retries.
+# A single monolithic transaction (2+ GiB) times out on slow mirrors and
+# --noconfirm does not answer group/provider selection prompts, so we:
+#   - feed empty lines to accept defaults (group=all, provider=1)
+#   - install in chunks so one failure does not abort everything
+#   - retry each chunk, refreshing mirrors between attempts
+#   - disable the download timeout so large packages can finish
+printf '%s\n' $BASE_PKGS > "$MOUNT_DIR/tmp/blacklogic-pkgs.txt"
+arch-chroot "$MOUNT_DIR" /bin/bash -c '
+    set -u
+    PKGS_FILE=/tmp/blacklogic-pkgs.txt
+    mapfile -t ALL < <(tr " " "\n" < "$PKGS_FILE" | grep -v "^$" | sort -u)
+    total=${#ALL[@]}
+    chunk=25
+    installed=0
+    failed=""
+    i=0
+    while [ $i -lt $total ]; do
+        batch=("${ALL[@]:$i:$chunk}")
+        i=$((i + chunk))
+        ok=0
+        for attempt in 1 2 3; do
+            echo ">>> Installing packages $((i-chunk+1))..$((i)) of $total (attempt $attempt)"
+            if yes "" | pacman -S --noconfirm --needed --disable-download-timeout "${batch[@]}"; then
+                ok=1
+                break
+            fi
+            echo "!!! Chunk failed (attempt $attempt). Refreshing mirrors..."
+            reflector --country-mirror --latest 10 --protocol https --save /etc/pacman.d/mirrorlist 2>/dev/null || true
+            pacman -Syy --noconfirm 2>/dev/null || true
+        done
+        if [ $ok -ne 1 ]; then
+            failed="$failed ${batch[*]}"
+        fi
+        installed=$((installed + ${#batch[@]}))
+    done
+    if [ -n "$failed" ]; then
+        echo "!!! The following packages failed to install after retries:"
+        for p in $failed; do echo "    - $p"; done
+        exit 1
+    fi
+    echo ">>> All $total packages installed."
+' || { echo "Package install failed."; exit 1; }
 
 log "Configuring system..."
 arch-chroot "$MOUNT_DIR" /bin/bash -c "
