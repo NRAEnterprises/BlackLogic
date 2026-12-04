@@ -44,7 +44,17 @@ fi
 log "Root: $ROOT_PATH | Boot: ${BOOT_PART:-none} | EFI: ${EFI_PART:-none}"
 
 mkdir -p "$MOUNT_DIR"
-mountpoint -q "$MOUNT_DIR" || mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR" || { echo "Root mount failed."; exit 1; }
+if ! mountpoint -q "$MOUNT_DIR"; then
+    if ! mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR" 2>/dev/null; then
+        # Root LV has no btrfs (or no @ subvolume) - (re)create it.
+        echo "Root LV missing btrfs/@ subvolume; (re)creating on $ROOT_PATH..."
+        mkfs.btrfs -f "$ROOT_PATH" || { echo "Root mkfs failed."; exit 1; }
+        mount -o compress=zstd:3 "$ROOT_PATH" "$MOUNT_DIR" || { echo "Root mount failed."; exit 1; }
+        btrfs subvolume create "$MOUNT_DIR/@" 2>/dev/null || true
+        umount "$MOUNT_DIR" 2>/dev/null || true
+        mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR" || { echo "Root mount failed."; exit 1; }
+    fi
+fi
 
 if [ ! -f "$MOUNT_DIR/etc/os-release" ]; then
     log "Bootstrapping Arch base..."

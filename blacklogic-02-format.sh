@@ -490,31 +490,48 @@ for D in "${DRIVES[@]}"; do
     fi
     sleep 1
 
+    # Create the thin pool sized to fill the VG (leave room for metadata).
+    # Only create once; on later drives grow it to consume newly added space.
     if ! lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
-        lvcreate --type thin-pool -l 50%VG -c "$CHUNK_SIZE" -n "$POOL_NAME" "$VG_NAME" 2>/dev/null || { echo "lvcreate thin-pool failed"; continue; }
+        lvcreate --type thin-pool -l 95%VG -c "$CHUNK_SIZE" -n "$POOL_NAME" "$VG_NAME" 2>/dev/null || { echo "lvcreate thin-pool failed"; continue; }
+    else
+        # Grow existing pool to absorb space from newly added PVs.
+        lvextend -l +100%FREE "$VG_NAME/$POOL_NAME" 2>/dev/null || true
     fi
 
-    lvchange -ay "$VG_NAME/blacklogic" 2>/dev/null || true
-    if ! lvs "$VG_NAME/blacklogic" &>/dev/null || ! blkid -s TYPE -o value "/dev/$VG_NAME/blacklogic" 2>/dev/null | grep -q btrfs; then
+    # Create the root LV only if missing or lacking a btrfs signature.
+    # NEVER reformat an existing valid root LV (that would destroy an install).
+    ROOT_OK=0
+    if lvs "$VG_NAME/blacklogic" &>/dev/null && blkid -s TYPE -o value "/dev/$VG_NAME/blacklogic" 2>/dev/null | grep -q btrfs; then
+        ROOT_OK=1
+    fi
+    if [ "$ROOT_OK" -eq 0 ]; then
+        lvchange -ay "$VG_NAME/blacklogic" 2>/dev/null || true
         if lvs "$VG_NAME/blacklogic" &>/dev/null; then lvremove -f "$VG_NAME/blacklogic" 2>/dev/null || true; fi
-        if ! lvcreate -V "$NEW_SIZE" --thinpool "$POOL_NAME" -n "blacklogic" "$VG_NAME" 2>/dev/null; then
+        # Size the root LV to fit inside the thin pool (90% of pool data size).
+        POOL_GIB=$(lvs --noheadings -o lv_size --units g "$VG_NAME/$POOL_NAME" 2>/dev/null | tr -dc '0-9' || echo 0)
+        ROOT_SIZE="$NEW_SIZE"
+        if [ "${POOL_GIB:-0}" -gt 0 ]; then
+            ROOT_MAX=$((POOL_GIB * 90 / 100))
+            [ "$ROOT_MAX" -lt 64 ] && ROOT_MAX=64
+            NEW_GIB=$(echo "$NEW_SIZE" | tr -dc '0-9')
+            if [ "${NEW_GIB:-0}" -gt "$ROOT_MAX" ]; then ROOT_SIZE="${ROOT_MAX}G"; fi
+        fi
+        if ! lvcreate -V "$ROOT_SIZE" --thinpool "$POOL_NAME" -n "blacklogic" "$VG_NAME" 2>/dev/null; then
             echo "lvcreate root LV failed on $DEV"
             continue
         fi
         lvchange -ay "$VG_NAME/blacklogic" 2>/dev/null || true
+        if ! mkfs.btrfs -f "/dev/$VG_NAME/blacklogic" >/dev/null 2>&1; then
+            echo "mkfs.btrfs failed on $DEV"
+            continue
+        fi
+        mkdir -p /tmp/blacklogic-mnt 2>/dev/null || true
+        if mount "/dev/$VG_NAME/blacklogic" /tmp/blacklogic-mnt 2>/dev/null; then
+            btrfs subvolume create /tmp/blacklogic-mnt/@ 2>/dev/null || true
+            umount /tmp/blacklogic-mnt 2>/dev/null || true
+        fi
     fi
-
-    if ! mkfs.btrfs -f "/dev/$VG_NAME/blacklogic"; then
-        echo "mkfs.btrfs failed on $DEV"
-        continue
-    fi
-    mkdir -p /tmp/blacklogic-mnt 2>/dev/null || true
-    if ! mount "/dev/$VG_NAME/blacklogic" /tmp/blacklogic-mnt; then
-        echo "Failed to mount root LV on $DEV"
-        continue
-    fi
-    btrfs subvolume create /tmp/blacklogic-mnt/@ 2>/dev/null || true
-    umount /tmp/blacklogic-mnt 2>/dev/null || true
     # Create blacksurgery LV in black_surgery VG
     if vgs black_surgery &>/dev/null && ! lvs black_surgery/blacksurgery &>/dev/null; then
         lvcreate -L 4G -n blacksurgery black_surgery 2>/dev/null || true
@@ -534,5 +551,58 @@ for D in "${DRIVES[@]}"; do
 done
 
 [ "$SUCCESS" -eq 0 ] && { echo "No drives formatted."; exit 1; }
+
+# Reconciliation pass: ensure every selected drive's LVM partition is a member
+# of black_pool. A drive skipped mid-loop (e.g. a transient failure) would
+# otherwise leave its partition bare and unused.
+RECONCILED=0
+if [ -f /tmp/blacklogic-selected-drives ]; then
+    while IFS= read -r entry; do
+        [ -z "$entry" ] && continue
+        SEL_NAME="${entry%%|*}"
+        [ -z "$SEL_NAME" ] && continue
+        [[ "$SEL_NAME" == "$LIVE_DRIVE" ]] && continue
+        SEL_DEV="/dev/$SEL_NAME"
+        [ -b "$SEL_DEV" ] || continue
+
+        # Find the LVM partition on this disk: either an LVM2_member, or a
+        # partition labeled black_pool that was never initialized (bare).
+        LVM_P=""
+        BARE_P=""
+        for p in $(lsblk -ln -o NAME "$SEL_DEV" 2>/dev/null); do
+            [ -z "$p" ] && continue
+            if blkid -s TYPE -o value "/dev/$p" 2>/dev/null | grep -q LVM2_member; then
+                LVM_P="/dev/$p"
+                break
+            fi
+            if [ -z "$BARE_P" ] && blkid -s PARTLABEL -o value "/dev/$p" 2>/dev/null | grep -qx "black_pool"; then
+                BARE_P="/dev/$p"
+            fi
+        done
+        # Prefer an existing PV; otherwise initialize the bare labeled partition.
+        if [ -z "$LVM_P" ] && [ -n "$BARE_P" ]; then
+            echo "Reconciling: initializing bare partition $BARE_P as PV..."
+            pvcreate -ff -y "$BARE_P" 2>/dev/null && LVM_P="$BARE_P" || true
+        fi
+        [ -z "$LVM_P" ] && continue
+
+        # Already a member of black_pool?
+        PV_VG=$(pvs --noheadings -o vg_name "$LVM_P" 2>/dev/null | tr -d ' ' || true)
+        if [ "$PV_VG" = "$VG_NAME" ]; then
+            continue
+        fi
+
+        echo "Reconciling: adding $LVM_P to $VG_NAME..."
+        pvcreate -ff -y "$LVM_P" 2>/dev/null || true
+        vgextend "$VG_NAME" "$LVM_P" 2>/dev/null && RECONCILED=1 || true
+    done < /tmp/blacklogic-selected-drives
+fi
+
+# If we reconciled new PVs, grow the thin pool to use the added space.
+if [ "$RECONCILED" -eq 1 ] && lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
+    lvextend -l +100%FREE "$VG_NAME/$POOL_NAME" 2>/dev/null || true
+    echo "Thin pool grown after reconciliation."
+fi
+
 echo "Format complete. Most drive space left unpartitioned for agent-driven expansion."
 exit 0
