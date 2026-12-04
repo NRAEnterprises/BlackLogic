@@ -311,6 +311,25 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c "
     sed -i 's/^HOOKS=.*/HOOKS=(base udev autodetect modconf block lvm2 filesystems keyboard)/' /etc/mkinitcpio.conf
 " || { echo "Config failed."; exit 1; }
 
+# Verify essential units were actually enabled; create the wants symlinks
+# manually if `systemctl enable` was a no-op inside the chroot. This is the
+# most common reason a freshly installed system has no network at first boot.
+log "Verifying enabled services..."
+for svc in NetworkManager sshd nftables chronyd fail2ban; do
+    if [ ! -f "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/${svc}.service" ] && \
+       [ ! -f "$MOUNT_DIR/etc/systemd/system/${svc}.service" ]; then
+        warn "$svc not enabled; creating symlink manually."
+        mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
+        ln -sf "/usr/lib/systemd/system/${svc}.service" "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/${svc}.service" 2>/dev/null || true
+    fi
+done
+# NetworkManager must be enabled for the installed system to get network.
+if [ ! -f "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/NetworkManager.service" ] && \
+   [ ! -f "$MOUNT_DIR/etc/systemd/system/NetworkManager.service" ]; then
+    mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
+    ln -sf /usr/lib/systemd/system/NetworkManager.service "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/NetworkManager.service" 2>/dev/null || true
+fi
+
 # Create user
 if [ "$USERNAME" != "root" ]; then
     arch-chroot "$MOUNT_DIR" /bin/bash -c "
@@ -320,11 +339,35 @@ if [ "$USERNAME" != "root" ]; then
     " || warn "User creation failed."
 fi
 
-# Enable display manager if selected
+# Enable display manager if selected, and switch the default target to
+# graphical so the DM actually starts at boot (enabling the unit alone is
+# not enough - the default target stays multi-user.target otherwise).
 if [ -n "$DM_PACKAGE" ]; then
-    arch-chroot "$MOUNT_DIR" /bin/bash -c "
-        systemctl enable ${DM_PACKAGE}.service
-    " || warn "DM enable failed."
+    DM_OK=0
+    # Ensure the DM package is actually installed before enabling it.
+    if arch-chroot "$MOUNT_DIR" /bin/bash -c "pacman -Q $DM_PACKAGE >/dev/null 2>&1"; then
+        DM_OK=1
+    else
+        echo "DM package $DM_PACKAGE not installed; installing..."
+        arch-chroot "$MOUNT_DIR" /bin/bash -c "yes '' | pacman -S --noconfirm --needed --disable-download-timeout $DM_PACKAGE" && DM_OK=1 || true
+    fi
+    if [ "$DM_OK" -eq 1 ]; then
+        arch-chroot "$MOUNT_DIR" /bin/bash -c "
+            systemctl enable ${DM_PACKAGE}.service
+            systemctl set-default graphical.target
+        " || warn "DM enable failed."
+        # Verify the display-manager symlink and default target were written.
+        if [ -f "$MOUNT_DIR/etc/systemd/system/display-manager.service" ] && [ -f "$MOUNT_DIR/etc/systemd/system/default.target" ]; then
+            log "Display manager $DM_PACKAGE enabled; default target = graphical."
+        else
+            warn "DM verification failed - creating symlinks manually."
+            ln -sf "/usr/lib/systemd/system/${DM_PACKAGE}.service" "$MOUNT_DIR/etc/systemd/system/display-manager.service" 2>/dev/null || true
+            ln -sf /usr/lib/systemd/system/graphical.target "$MOUNT_DIR/etc/systemd/system/default.target" 2>/dev/null || true
+        fi
+    else
+        warn "Could not enable $DM_PACKAGE; system will boot to console."
+        ln -sf /usr/lib/systemd/system/multi-user.target "$MOUNT_DIR/etc/systemd/system/default.target" 2>/dev/null || true
+    fi
 fi
 
 # Generate fstab
