@@ -1,0 +1,3408 @@
+diff --git a/README.md b/README.md
+index d686b42..84b0cf5 100644
+--- a/README.md
++++ b/README.md
+@@ -75,7 +75,7 @@ bash black_build.sh
+ bash /path/to/blacklogic.sh
+ ```
+ 
+-This will run the install stages in sequence and automatically invoke recovery helpers if a stage fails.
++This runs the install stages in sequence. A format failure stops the pipeline rather than invoking the destructive drive fixer; inspect `/var/log/blacklogic-format.log` before retrying. Choosing `none` at drive selection cancels the pipeline. For a bootstrap transport failure, the orchestrator checks the actual bootstrap URL, tries one restart of an active network service if needed, and retries the bootstrap only if the URL responds. Stage 3 attempts only the scoped remedies below; an unresolved failure does not restart the installer or reach reboot. Logs are diagnostic output, not a source of drive selections or recovery decisions.
+ 
+ ## Manual/advanced usage
+ 
+@@ -88,7 +88,7 @@ bash black_build.sh
+ The helper scripts can also be used individually when debugging or recovering from install failures:
+ 
+ ```bash
+-bash blacklogic-fix-drives.sh
++bash blacklogic-fix-drives.sh --wipe-signatures /dev/WHOLE_DISK
+ bash blacklogic-fix-mount.sh
+ bash blacklogic-fix-network.sh
+ ```
+@@ -108,8 +108,8 @@ Because the scripts write and modify partition tables, LVM metadata, and boot co
+ 
+ ## New features
+ 
+-- **Pool agent**: The `blacklogic-pool-agent.sh` runs as a systemd timer (installed automatically) to monitor thin-pool usage and dynamically expand storage from unpartitioned drive space or new drives.
+-- **Tool auto-install**: All scripts source `blacklogic-ensure-tools.sh` which automatically installs missing dependencies via network (pacman/apt/dnf/yum) with USB device fallback.
++- **Pool agent**: Monitors the BlackLogic thin pool and only grows it using free extents already in the verified volume group. It does not partition disks or automatically add new drives.
++- **Tool auto-install**: All scripts source `blacklogic-ensure-tools.sh` which automatically installs missing dependencies via network (pacman/apt/dnf/yum). If offline, install dependencies yourself from trusted media; BlackLogic does not mount arbitrary USB disks.
+ - **Aggressive environment lockdown**: Stage 1 kills desktop environments, display managers, and locks the session for uninterrupted installation.
+ - **Location-independent**: The orchestrator resolves sibling scripts relative to its own path.
+ - **Keep-awake lock**: `blacklogic-keep-awake.sh` disables sleep, suspend, hibernate, screen blanking, and auto-dim for the duration of the process.
+@@ -119,6 +119,7 @@ Because the scripts write and modify partition tables, LVM metadata, and boot co
+ 
+ - Arch Linux live environment or equivalent bootable installer system
+ - root privileges
++- Python 3 and util-linux available in the live environment before running the installer
+ - compatible UEFI system
+ - target disks identified in advance
+ - understanding that the scripts will erase and recreate partitions and LVM structures
+@@ -127,6 +128,30 @@ Because the scripts write and modify partition tables, LVM metadata, and boot co
+ 
+ Use this project at your own risk. These scripts are intentionally aggressive with disk operations. Always back up important data before running them.
+ 
++## Current-boot storage protection
++
++`blacklogic.sh` makes a fresh block inventory before starting the stages. The same read-only guard runs when storage stages and manual helpers are invoked directly. It traces the running root, separate boot and core system mounts, and mounted Arch live media through partitions, loop-backed overlay layers, device-mapper/RAID dependencies, and Btrfs membership. An unprovable boot device stops the run; an Arch ISO copied to RAM with its source no longer mounted is not a supported destructive-install environment.
++
++Storage stages recheck physical target ancestry, VG members, and target mounts before write phases. Devices added or replaced after discovery are not used in that run. Raw formatting also excludes mounted devices, active swap, devices with holders, and existing LVM PV signatures. No drives are selected by default. Select disk numbers (or explicitly type `all`), review the proposed erasure, and type `ERASE` to proceed. An unmounted data disk can still be eligible. Every selected disk must pass the capacity preflight before any selected disk is written, including space for the fixed 64 GiB initial pool, planned boot/recovery/swap partitions and GPT reserve. For HDD-only selections, the first selected disk receives the boot and EFI partitions. If a later operation fails, the run stops and warns that prior changes cannot be rolled back automatically. Do not hotplug disks during any destructive operation.
++
++The manual drive fixer accepts only explicit whole-disk arguments and validates the complete set before clearing signatures; it never removes a VG. Installation handoff lives in a private `/run` directory for that invocation, not in logs or previous runs’ state files.
++
++## Installer recovery
++
++| Current-run evidence | Action and success check |
++| --- | --- |
++| Package download timed out or reported a network transport error | Check the Arch repository endpoint and restore an active live-network service if necessary; allow one download retry per run after the probe passes. |
++| A package file download returned HTTP 404 | Allow one refresh and full upgrade including the requested targets (`pacman -Syu`), not a refresh-only followed by a partial upgrade. |
++| Required package/group missing after installation | Install the exact missing target and verify the package or all group members. |
++| NetworkManager or selected display manager unit is missing | Reinstall the exact owning package once; require the unit file and verify enablement in the target. |
++| Boot kernel or GRUB EFI platform files missing | Verify target boot mounts; reinstall `linux` or `grub` once and check the artifact. Generate and verify the initramfs before installing GRUB. |
++| GRUB returns success without the removable EFI binary | Verify the EFI mount again, try the named EFI loader without touching NVRAM, and compare the copied removable binary with its source. Check the generated GRUB configuration with `grub-script-check`. |
++| Trust/signature checks, transaction locks, dependency conflicts, permission errors, full storage, wrong mounts, failed GRUB commands without a verified remedy, or unknown errors | Stop with the diagnostic. Do not disable signature checking, delete locks, replay a possibly interrupted write, or format storage. |
++
++## Local checks
++
++Run `python3 -m unittest discover -s tests -v` for non-destructive mocked regression tests, including entry-point fallback tests with inert child scripts. Use an Arch live UEFI VM with disposable disks to verify the real installation and boot paths.
++
+ ## License
+ 
+ This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+diff --git a/black_aftermath.sh b/black_aftermath.sh
+index ac45fd7..b84666b 100755
+--- a/black_aftermath.sh
++++ b/black_aftermath.sh
+@@ -5,6 +5,8 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
+ warn() { echo "[$(date +%H:%M:%S)] WARNING: $*" >&2; }
+ fail() { echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
+ 
++# The host-side Stage 4 must validate the target mount tree before chrooting.
++[ "${BLACKLOGIC_AFTER_GUARD:-}" = 1 ] && systemd-detect-virt --chroot || fail "Run through guarded BlackLogic aftermath."
+ # Ensure we're in chroot with pacman
+ command -v pacman >/dev/null 2>&1 || fail "pacman not found; not in Arch chroot"
+ 
+diff --git a/black_build.sh b/black_build.sh
+index bb6ef9b..f3d5ae8 100755
+--- a/black_build.sh
++++ b/black_build.sh
+@@ -12,12 +12,13 @@ done
+ [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+ [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+ require_root
++source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
++bl_storage_init
+ ensure_tools parted wipefs pvcreate vgcreate vgextend lvcreate lvextend mkfs.fat mkfs.btrfs partprobe blkid lsblk lvs vgs pvs mount umount findmnt 2>/dev/null || true
+ 
+ MOUNT_DIR="/mnt/blackarch"
+ NEW_SIZE="${SURGERY_SIZE:-64GiB}"
+ CHUNK_SIZE="1G"
+-STATE_FILE="/tmp/blacklogic-state"
+ LOG_FILE="/var/log/blacklogic-build.log"
+ 
+ log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
+@@ -28,11 +29,12 @@ cleanup() {
+     local exit_code=$?
+     echo "ERROR: Command failed with exit code $exit_code" >&2
+     umount -R "$MOUNT_DIR" 2>/dev/null || true
+-    swapoff -a 2>/dev/null || true
+     exit $exit_code
+ }
+ trap cleanup ERR
+ 
++bl_require tree "$MOUNT_DIR"
++
+ # Discover existing partitions
+ echo "=== Discovering existing partitions ==="
+ 
+@@ -47,6 +49,7 @@ while IFS= read -r line; do
+     LABEL=$(echo "$line" | awk '{print $2}')
+     FSTYPE=$(echo "$line" | awk '{print $3}')
+ 
++    bl_storage partition "$DEV" 2>/dev/null || continue
+     case "$LABEL" in
+         BLACK-EFI|black_EFI) EFI_PARTS+=("$DEV") ;;
+         black_boot) BOOT_PARTS+=("$DEV") ;;
+@@ -65,8 +68,10 @@ echo "Found PV partitions: ${PV_PARTS[*]:-none}"
+ echo "Found SWAP partitions: ${SWAP_PARTS[*]:-none}"
+ 
+ # Use first EFI and BOOT if found
+-EFI_PART="${EFI_PARTS[0]:-}"
+-BOOT_PART="${BOOT_PARTS[0]:-}"
++[ "${#EFI_PARTS[@]}" -eq 1 ] && [ "${#BOOT_PARTS[@]}" -eq 1 ] || fail "No unique safe boot/EFI pair."
++EFI_PART="${EFI_PARTS[0]}"
++BOOT_PART="${BOOT_PARTS[0]}"
++bl_require filesystem "$EFI_PART" "$BOOT_PART"
+ 
+ if [ -z "$EFI_PART" ] || [ -z "$BOOT_PART" ]; then
+     echo "ERROR: Could not find EFI or BOOT partition"
+@@ -104,20 +109,23 @@ echo "Available PV partitions: ${AVAILABLE_PVS[*]}"
+ 
+ # Activate LVM
+ echo "=== Activating LVM ==="
+-vgscan --mknodes >/dev/null 2>&1 || true
+-vgchange -ay >/dev/null 2>&1 || true
+ udevadm settle >/dev/null 2>&1 || true
+ sleep 1
+ 
+ # Create black_pool VG
+ VG_NAME="black_pool"
+ if vgs "$VG_NAME" &>/dev/null; then
++    bl_require_vg "$VG_NAME"
++    vgchange -ay "$VG_NAME" || fail "Could not activate $VG_NAME"
+     echo "VG $VG_NAME already exists."
+ else
+     echo "Creating VG $VG_NAME..."
++    bl_require partition "${AVAILABLE_PVS[@]}"
+     vgcreate "$VG_NAME" "${AVAILABLE_PVS[@]}" || fail "vgcreate failed"
+ fi
+ 
++bl_require_vg "$VG_NAME"
++
+ # Create thin pool
+ POOL_NAME="black_pool"
+ if ! lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
+@@ -131,6 +139,7 @@ if ! lvs "$VG_NAME/$POOL_VOL_NAME" &>/dev/null; then
+     echo "Creating root LV..."
+     lvcreate -V "$NEW_SIZE" --thinpool "$POOL_NAME" -n "$POOL_VOL_NAME" "$VG_NAME" || fail "lvcreate root LV failed"
+     lvchange -ay "$VG_NAME/$POOL_VOL_NAME" 2>/dev/null || true
++    bl_require device "/dev/$VG_NAME/$POOL_VOL_NAME"
+     mkfs.btrfs -f "/dev/$VG_NAME/$POOL_VOL_NAME" || fail "mkfs.btrfs failed"
+ fi
+ 
+@@ -143,27 +152,37 @@ if ! vgs "$SURGERY_VG" &>/dev/null; then
+         [ -z "$line" ] && continue
+         DEV=$(echo "$line" | awk '{print $1}')
+         LABEL=$(echo "$line" | awk '{print $2}')
+-        [ "$LABEL" = "black_surgery" ] && SURGERY_PARTS+=("$DEV")
++        if [ "$LABEL" = "black_surgery" ] && bl_storage partition "$DEV" 2>/dev/null; then
++            SURGERY_PARTS+=("$DEV")
++        fi
+     done < <(blkid -o export 2>/dev/null | awk -F= '/DEVNAME=/{dev=$2} /LABEL=/{label=$2} /^$/{if(dev) print dev,label; dev="";label=""}')
+ 
+     if [ "${#SURGERY_PARTS[@]}" -gt 0 ]; then
+         echo "Creating surgery VG..."
+-        pvcreate -ff -y "${SURGERY_PARTS[@]}" 2>/dev/null || true
+-        vgcreate "$SURGERY_VG" "${SURGERY_PARTS[@]}" 2>/dev/null || true
+-        lvcreate -L 4G -n blacksurgery "$SURGERY_VG" 2>/dev/null || true
+-        mkfs.btrfs -f "/dev/$SURGERY_VG/blacksurgery" >/dev/null 2>&1 || true
++        bl_require partition "${SURGERY_PARTS[@]}"
++        pvcreate -y "${SURGERY_PARTS[@]}" || fail "Could not prepare surgery PVs."
++        vgcreate "$SURGERY_VG" "${SURGERY_PARTS[@]}" || fail "Could not create surgery VG."
++        bl_require_vg "$SURGERY_VG"
++        lvcreate -L 4G -n blacksurgery "$SURGERY_VG" || fail "Could not create surgery volume."
++        bl_require device "/dev/$SURGERY_VG/blacksurgery"
++        mkfs.btrfs -f "/dev/$SURGERY_VG/blacksurgery" || fail "Could not format surgery volume."
+     fi
+ fi
+ 
+ # Mount and setup
++bl_require filesystem "/dev/$VG_NAME/$POOL_VOL_NAME" "$BOOT_PART" "$EFI_PART"
+ echo "=== Mounting and configuring ==="
+ mkdir -p "$MOUNT_DIR"
+ mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "/dev/$VG_NAME/$POOL_VOL_NAME" "$MOUNT_DIR" || { echo "Failed to mount root"; exit 1; }
+ 
+-mkdir -p "${MOUNT_DIR}/boot" "${MOUNT_DIR}/boot/efi"
++bl_require tree "$MOUNT_DIR"
++mkdir -p "${MOUNT_DIR}/boot"
+ mount "$BOOT_PART" "${MOUNT_DIR}/boot" || { echo "Failed to mount boot"; exit 1; }
++bl_require tree "$MOUNT_DIR"
++mkdir -p "${MOUNT_DIR}/boot/efi"
+ mount "$EFI_PART" "${MOUNT_DIR}/boot/efi" || { echo "Failed to mount EFI"; exit 1; }
+ 
++bl_require tree "$MOUNT_DIR"
+ # Generate fstab
+ ROOT_UUID=$(blkid -s UUID -o value "/dev/$VG_NAME/$POOL_VOL_NAME" 2>/dev/null || true)
+ BOOT_UUID=$(blkid -s UUID -o value "$BOOT_PART" 2>/dev/null || true)
+@@ -187,11 +206,11 @@ for d in dev proc sys run; do
+ done
+ 
+ echo "=== Running install script ==="
++bl_require tree "$MOUNT_DIR"
+ "$SCRIPT_DIR/blacklogic-03-install.sh"
+ 
+ echo "=== Unmounting ==="
+ umount -R "$MOUNT_DIR" 2>/dev/null || true
+-swapoff -a 2>/dev/null || true
+ 
+ echo "SUCCESS: BlackLogic build complete."
+-exit 0
+\ No newline at end of file
++exit 0
+diff --git a/black_surgery.sh b/black_surgery.sh
+index eb2dcf3..71f6ade 100755
+--- a/black_surgery.sh
++++ b/black_surgery.sh
+@@ -12,6 +12,8 @@ done
+ [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+ [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+ require_root
++source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
++bl_storage_init
+ ensure_tools vgscan vgchange lvs lvcreate lvextend lvremove mkfs.btrfs mount umount btrfs arch-chroot grub-install grub-mkconfig efibootmgr 2>/dev/null || true
+ 
+ # --- Variables ---
+@@ -20,15 +22,14 @@ POOL_VOL_NAME="blacklogic"
+ MAIN_ROOT="/dev/$VG_NAME/$POOL_VOL_NAME"
+ MOUNT_DIR="/mnt/blackarch"
+ NEW_SIZE="${SURGERY_SIZE:-64GiB}"
+-STATE_FILE="/tmp/blacklogic-state"
+ LOG_FILE="/var/log/blacklogic-surgery.log"
+ 
+ log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
+ warn() { echo "[$(date +%H:%M:%S)] WARNING: $*" >&2; }
+ fail() { echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
+ 
+-# --- Load state ---
+-[ -f "$STATE_FILE" ] && source "$STATE_FILE"
++bl_require tree "$MOUNT_DIR"
++bl_require_vg "$VG_NAME"
+ 
+ # --- Trap Handler ---
+ cleanup_and_fallback() {
+@@ -53,7 +54,6 @@ trap cleanup_and_fallback ERR
+ # --- Execution Body ---
+ 
+ echo "1. Activating LVM..."
+-vgscan --mknodes >/dev/null 2>&1 || true
+ vgchange -ay "$VG_NAME" >/dev/null 2>&1 || true
+ udevadm settle >/dev/null 2>&1 || true
+ sleep 1
+@@ -63,18 +63,12 @@ EFI_PART="${EFI_PART:-}"
+ BOOT_PART="${BOOT_PART:-}"
+ 
+ if [ -z "$EFI_PART" ]; then
+-    EFI_PART=$(blkid -t LABEL="BLACK-EFI" -o device 2>/dev/null | head -n1)
+-    [ -z "$EFI_PART" ] && EFI_PART=$(blkid -t LABEL="black_EFI" -o device 2>/dev/null | head -n1)
++    EFI_PART=$(bl_safe_label BLACK-EFI black_EFI) || fail "No unique safe EFI partition."
+ fi
+ if [ -z "$BOOT_PART" ]; then
+-    BOOT_PART=$(blkid -t LABEL="black_boot" -o device 2>/dev/null | head -n1)
+-fi
+-
+-if [ -z "$EFI_PART" ] || [ -z "$BOOT_PART" ]; then
+-    echo "ERROR: EFI or BOOT partition not found" >&2
+-    echo "Use blkid to find partitions and set EFI_PART and BOOT_PART environment variables" >&2
+-    exit 1
++    BOOT_PART=$(bl_safe_label black_boot) || fail "No unique safe boot partition."
+ fi
++bl_require filesystem "$MAIN_ROOT" "$BOOT_PART" "$EFI_PART"
+ 
+ echo "2. Preparing directories and unmounting leftovers..."
+ mkdir -p "$MOUNT_DIR"
+@@ -104,6 +98,7 @@ mount --bind /dev "${MOUNT_DIR}/dev" || { echo "Failed to bind dev"; exit 1; }
+ mount --bind /proc "${MOUNT_DIR}/proc" || { echo "Failed to bind proc"; exit 1; }
+ mount --bind /sys "${MOUNT_DIR}/sys" || { echo "Failed to bind sys"; exit 1; }
+ 
++bl_require tree "$MOUNT_DIR"
+ echo "6. Rebuilding Initramfs and GRUB..."
+ arch-chroot "$MOUNT_DIR" /bin/bash -c "
+     set -e
+@@ -116,4 +111,4 @@ echo "7. Unmounting everything cleanly..."
+ umount -R "$MOUNT_DIR" 2>/dev/null || true
+ 
+ echo "SUCCESS: The operation completed and the system is ready to reboot."
+-exit 0
+\ No newline at end of file
++exit 0
+diff --git a/blacklogic-01-env.sh b/blacklogic-01-env.sh
+index e7b495a..9e255c8 100755
+--- a/blacklogic-01-env.sh
++++ b/blacklogic-01-env.sh
+@@ -48,9 +48,5 @@ xset s off 2>/dev/null || true
+ xset -dpms 2>/dev/null || true
+ sleep 0.5
+ 
+-# --- Section 4: Write state ---
+-echo "Writing state..."
+-echo "HOST_INIT=$HOST_INIT" > /tmp/blacklogic-state
+-echo "HOST_DM=$HOST_DM" >> /tmp/blacklogic-state
+ echo "Stage 1 complete."
+ exit 0
+diff --git a/blacklogic-02-format.sh b/blacklogic-02-format.sh
+index 50db8bb..609ad87 100755
+--- a/blacklogic-02-format.sh
++++ b/blacklogic-02-format.sh
+@@ -7,18 +7,30 @@ done
+ [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+ [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+ require_root
++source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
++bl_storage_init
+ ensure_tools parted wipefs pvcreate vgcreate vgextend lvcreate lvextend mkfs.fat mkfs.btrfs partprobe blkid lsblk jq blockdev udevadm smartctl mdadm fuser pkill systemctl modprobe swapon mkswap lvs vgs pvs mount umount findmnt wget tar zstd 2>/dev/null || true
+ 
+ VG_NAME="black_pool"
+ POOL_NAME="black_pool"
+ NEW_SIZE="64GiB"
+ CHUNK_SIZE="1G"
+-STATE_FILE="/tmp/blacklogic-state"
++STATE_FILE=$(bl_state_path) || exit 20
++if [ -z "$STATE_FILE" ]; then
++    bl_prepare_run
++    OWN_RUN_DIR=1
++    STATE_FILE=$(bl_state_path) || exit 20
++fi
+ LOG_FILE="/var/log/blacklogic-format.log"
+-PROGRESS_FILE="/tmp/blacklogic-progress"
++PROGRESS_FILE="$BLACKLOGIC_RUN_DIR/progress"
+ STARTING_POOL_GIB="64"
+-LOCK_FILE="/tmp/blacklogic-format.lock"
++LOCK_FILE="/run/lock/blacklogic-format.lock"
+ MAX_PART_WAIT="60"
++# Include room for GPT backup metadata and 4 GiB recovery LV + LVM overhead.
++SURGERY_END_MIB=5761
++NVME_SWAP_END_MIB=13953
++MIB_BYTES=1048576
++FORMAT_STARTED=0
+ EFI_PART_SAVED=0
+ FIRMWARE_DETECTED=0
+ 
+@@ -27,6 +39,14 @@ mkdir -p /tmp
+ warn() { echo "WARNING: $*" >&2; }
+ log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
+ fail() { echo "FATAL: $*" >&2; exit 1; }
++format_exit_notice() {
++    local status=$?
++    if [ "$status" -ne 0 ] && [ "$FORMAT_STARTED" -eq 1 ]; then
++        echo "WARNING: Formatting stopped after disk changes began; selected disks may be partially modified. No rollback was attempted." >&2
++    fi
++    if [ "${OWN_RUN_DIR:-0}" -eq 1 ]; then bl_cleanup_run; fi
++}
++trap format_exit_notice EXIT
+ 
+ # Prevent concurrent execution
+ exec 9>"$LOCK_FILE"
+@@ -55,12 +75,8 @@ make_uuid() {
+ 
+ clear_foreign_signatures() {
+     local dev="$1"
+-    mdadm --zero-superblock "$dev" 2>/dev/null || true
+-    zpool labelclear -f "$dev" 2>/dev/null || true
+-    dmraid -r -E "$dev" 2>/dev/null || true
+-    wipefs -a "$dev" 2>/dev/null || true
+-    dd if=/dev/zero of="$dev" bs=1M count=10 conv=fsync 2>/dev/null || true
+-    dd if=/dev/zero of="$dev" bs=1M seek=$(($(blockdev --getsz "$dev" 2>/dev/null || echo 0) / 2048 - 10)) count=10 conv=fsync 2>/dev/null || true
++    bl_require idle "$dev"
++    wipefs --all -- "$dev" || fail "Cannot clear signatures on $dev."
+ }
+ 
+ wait_for_partition() {
+@@ -146,16 +162,14 @@ detect_firmware() {
+ 
+ # Interactive drive selection
+ select_drives_to_format() {
++    local candidates
+     local -a ALL_DRIVES=()
++    candidates=$(bl_storage candidates) || bl_storage_die 'could not enumerate eligible disks'
+ 
+     # Gather all eligible drives
+     while IFS= read -r DEV_NAME; do
+         [ -z "$DEV_NAME" ] && continue
+-        [[ "$DEV_NAME" == "$LIVE_DRIVE" ]] && continue
+         local DEV="/dev/$DEV_NAME"
+-        local SIZE=$(blockdev --getsize64 "$DEV" 2>/dev/null || echo 0)
+-        [ "$SIZE" -lt 1000000000 ] && continue
+-
+         # Check if drive has data
+         local HAS_DATA=0
+         if blkid -s TYPE "$DEV" &>/dev/null || lsblk -n -o FSTYPE "$DEV" 2>/dev/null | grep -q .; then
+@@ -167,166 +181,76 @@ select_drives_to_format() {
+         fi
+ 
+         local SIZE_HR=$(lsblk -bdno SIZE "$DEV" 2>/dev/null | numfmt --to=iec 2>/dev/null || echo "${SIZE}B")
+-        local STATUS="empty"
++        local STATUS="no recognized signatures (not proof of empty)"
+         [ "$HAS_DATA" -eq 1 ] && STATUS="has data"
+         ALL_DRIVES+=("$DEV_NAME|$SIZE_HR|$STATUS")
+-    done < <(lsblk -J -b -o NAME,TYPE 2>/dev/null | jq -r '.blockdevices[]? | select(.type=="disk") | select(.name|startswith("zram")|not) | select(.name|startswith("loop")|not) | .name')
++    done <<< "$candidates"
+ 
+     if [ "${#ALL_DRIVES[@]}" -eq 0 ]; then
+-        echo "No eligible drives found."
+-        exit 0
++        fail "No eligible drives found."
+     fi
+ 
+-    # All drives selected by default
+-    local -a SELECTED=("${ALL_DRIVES[@]}")
+-
++    # A blank, invalid, or interrupted answer must never erase any disk.
++    local -a FINAL_SELECTED=() INPUT_SEL=()
++    local -A CHOSEN=()
++    local i=1 sel idx
+     echo "=== Drive Selection ==="
+-    echo "ALL drives are selected by default. Enter numbers to DESELECT (space-separated)."
+-    echo "Press Enter to use ALL drives, or 'none' to skip all."
+-    echo ""
+-    local i=1
++    echo "No drives are selected. Enter numbers to SELECT, 'all' to select all, or 'none' to cancel."
+     for entry in "${ALL_DRIVES[@]}"; do
+         IFS='|' read -r DEV_NAME SIZE_HR STATUS <<< "$entry"
+-        echo "  $i) /dev/$DEV_NAME ($SIZE_HR) - $STATUS [SELECTED]"
++        echo "  $i) /dev/$DEV_NAME ($SIZE_HR) - $STATUS"
+         i=$((i + 1))
+     done
+-    echo ""
+-    echo "Enter numbers to DESELECT (or press Enter for all):"
+-    read -r -a INPUT_SEL < /dev/tty
+-
+-    # Process deselection
+-    if [ "${#INPUT_SEL[@]}" -gt 0 ] && [ "${INPUT_SEL[0]}" != "none" ]; then
++    read -r -t 300 -a INPUT_SEL < /dev/tty || { echo "Drive selection canceled."; exit 2; }
++    if [ "${#INPUT_SEL[@]}" -eq 0 ] || { [ "${#INPUT_SEL[@]}" -eq 1 ] && [ "${INPUT_SEL[0]}" = none ]; }; then
++        echo "No drives selected for formatting."
++        exit 2
++    fi
++    if [ "${#INPUT_SEL[@]}" -eq 1 ] && [ "${INPUT_SEL[0]}" = all ]; then
++        FINAL_SELECTED=("${ALL_DRIVES[@]}")
++    else
+         for sel in "${INPUT_SEL[@]}"; do
+-            if [[ "$sel" =~ ^[0-9]+$ ]] && [ "$sel" -ge 1 ] && [ "$sel" -le "${#ALL_DRIVES[@]}" ]; then
+-                local idx=$((sel - 1))
+-                SELECTED[$idx]=""
+-            fi
++            [[ "$sel" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "Invalid selection: $sel" >&2; exit 2; }
++            idx=$((10#$sel - 1))
++            [ "$idx" -lt "${#ALL_DRIVES[@]}" ] || { echo "Selection out of range: $sel" >&2; exit 2; }
++            [ -z "${CHOSEN[$idx]:-}" ] || { echo "Duplicate selection: $sel" >&2; exit 2; }
++            CHOSEN[$idx]=1
++            FINAL_SELECTED+=("${ALL_DRIVES[$idx]}")
+         done
+-    elif [ "${#INPUT_SEL[@]}" -gt 0 ] && [ "${INPUT_SEL[0]}" = "none" ]; then
+-        SELECTED=()
+-    fi
+-
+-    # Filter out deselected
+-    local -a FINAL_SELECTED=()
+-    for entry in "${SELECTED[@]}"; do
+-        [ -n "$entry" ] && FINAL_SELECTED+=("$entry")
+-    done
+-
+-    # If no drives selected, exit
+-    if [ "${#FINAL_SELECTED[@]}" -eq 0 ]; then
+-        echo "No drives selected for formatting."
+-        exit 0
+     fi
+ 
+     # Save selection
+-    printf '%s\n' "${FINAL_SELECTED[@]}" > /tmp/blacklogic-selected-drives
++    printf '%s\n' "${FINAL_SELECTED[@]}" > "$BLACKLOGIC_RUN_DIR/selected"
+ }
+ 
+ echo "=== Stage 2: Drive Formatting ==="
+-[ -f "$STATE_FILE" ] && . "$STATE_FILE"
+-
+-LIVE_PART=$(findmnt -n -o SOURCE / 2>/dev/null | sed 's/\[.*//' || true)
+-LIVE_DRIVE=""
+-if [ -n "${LIVE_PART:-}" ]; then
+-    # If it's an LVM LV, trace to physical disk
+-    if [[ "$LIVE_PART" == /dev/mapper/* ]] || [[ "$LIVE_PART" == /dev/*vg* ]] || [[ "$LIVE_PART" == /dev/*vg-* ]]; then
+-        # Get PVs backing this LV
+-        LIVE_DRIVE=$(lsblk -no PKNAME "$LIVE_PART" 2>/dev/null | head -n1 || true)
+-        if [ -z "${LIVE_DRIVE:-}" ]; then
+-            # Try lvs to find PV
+-            LV_NAME=$(basename "$LIVE_PART")
+-            VG_NAME_LV=$(lvs --noheadings -o vg_name "$LIVE_PART" 2>/dev/null | tr -d ' ' || true)
+-            if [ -n "$VG_NAME_LV" ]; then
+-                LIVE_DRIVE=$(pvs --noheadings -o pv_name -S "vg_name=$VG_NAME_LV" 2>/dev/null | head -n1 | sed 's|/dev/||;s/[0-9]*$//;s/p$//' || true)
+-            fi
+-        fi
+-    else
+-        LIVE_DRIVE=$(lsblk -no PKNAME "$LIVE_PART" 2>/dev/null | head -n1 || true)
+-    fi
+-    [ -n "${LIVE_DRIVE:-}" ] || LIVE_DRIVE=$(basename "$LIVE_PART" 2>/dev/null | sed 's/[0-9]*$//' || true)
+-    [[ "$LIVE_DRIVE" == *p ]] && LIVE_DRIVE="${LIVE_DRIVE%p}"
++if vgs "$VG_NAME" &>/dev/null; then
++    bl_require_vg "$VG_NAME"
++    vgchange -ay "$VG_NAME" || fail "Could not activate $VG_NAME"
+ fi
+-if [ -n "${LIVE_DRIVE:-}" ]; then
+-    echo "Live OS: /dev/$LIVE_DRIVE (BLINDED)"
+-else
+-    echo "Live OS: unknown"
++if vgs black_surgery &>/dev/null; then
++    bl_require_vg black_surgery
+ fi
+ 
+-# Detect firmware
+ detect_firmware
+-
+-if vgs "$VG_NAME" &>/dev/null; then
+-    vgchange -ay "$VG_NAME" &>/dev/null || true
+-    sleep 1
+-    ROOT_LV=$(lvs --noheadings -o lv_name "$VG_NAME" 2>/dev/null | grep -v "$POOL_NAME" | grep -v "\[" | head -n1 | tr -d ' ' || true)
+-
+-    if [ -n "${ROOT_LV:-}" ] && [ -b "/dev/$VG_NAME/$ROOT_LV" ]; then
+-        echo "Existing pool found: /dev/$VG_NAME/$ROOT_LV"
+-        echo "Scanning for unclaimed drives..."
+-        NEED_FORMAT=0
+-        while IFS= read -r DEV_NAME; do
+-            [ -z "$DEV_NAME" ] && continue
+-            [[ "$DEV_NAME" == "$LIVE_DRIVE" ]] && continue
+-            DEV="/dev/$DEV_NAME"
+-            lsblk -n -o MOUNTPOINT "$DEV" 2>/dev/null | grep -q "/" && continue
+-
+-            IN_VG=0
+-            while IFS= read -r PV; do
+-                [ -z "$PV" ] && continue
+-                if [[ "$PV" == "$DEV"* ]]; then
+-                    PV_VG=$(pvs --noheadings -o vg_name "$PV" 2>/dev/null | tr -d ' ' || true)
+-                    [[ "${PV_VG:-}" == "$VG_NAME" ]] && IN_VG=1
+-                fi
+-            done < <(pvs --noheadings -o pv_name 2>/dev/null | tr -d ' ')
+-
+-            if [ "$IN_VG" -eq 0 ]; then
+-                echo "Unclaimed drive detected: $DEV"
+-                NEED_FORMAT=1
+-            fi
+-        done < <(lsblk -J -b -o NAME,TYPE 2>/dev/null | jq -r '.blockdevices[]? | select(.type=="disk") | select(.name|startswith("zram")|not) | select(.name|startswith("loop")|not) | .name')
+-
+-        if [ "$NEED_FORMAT" -eq 0 ] && blkid -s TYPE -o value "/dev/$VG_NAME/blacklogic" 2>/dev/null | grep -q btrfs; then
+-            echo "Pool is COMPLETE. All physical drives are in $VG_NAME."
+-            exit 0
+-        fi
+-        echo "Missing drives detected. Proceeding to format them."
+-    else
+-        echo "Pool exists but root LV is invalid. Purging metadata."
+-        vgchange -an "$VG_NAME" 2>/dev/null || true
+-        vgremove -f "$VG_NAME" 2>/dev/null || true
+-    fi
++eligible=$(bl_storage candidates) || bl_storage_die 'could not enumerate eligible disks'
++if [ -z "$eligible" ] && [ -b "/dev/$VG_NAME/blacklogic" ]; then
++    bl_require filesystem "/dev/$VG_NAME/blacklogic"
++    echo "No unclaimed eligible disks; retaining the existing BlackLogic root."
++    exit 0
+ fi
+ 
+ # Select drives to format
+ select_drives_to_format
+ 
++# Classify the whole current selection before planning any destructive operation.
+ declare -a DRIVES=()
++HAS_BOOT_LAYOUT=0
+ while IFS= read -r line; do
+     [ -z "$line" ] && continue
+     IFS='|' read -r DEV_NAME SIZE_HR STATUS <<< "$line"
+     DEV="/dev/$DEV_NAME"
+-
+-    if is_drive_done "$DEV"; then
+-        echo "$DEV already recorded as formatted. Skipping."
+-        continue
+-    fi
+-
+-    lsblk -n -o MOUNTPOINT "$DEV" 2>/dev/null | grep -q "/" && continue
+-    SIZE=$(blockdev --getsize64 "$DEV" 2>/dev/null || echo 0)
+-    [ "$SIZE" -lt 1000000000 ] && continue
+-
+-    disk_healthy "$DEV" || { echo "$DEV failed health check (non-fatal, continuing)."; }
+-
+-    IN_VG=0
+-    while IFS= read -r PV; do
+-        [ -z "$PV" ] && continue
+-        if [[ "$PV" == "$DEV"* ]]; then
+-            PV_VG=$(pvs --noheadings -o vg_name "$PV" 2>/dev/null | tr -d ' ' || true)
+-            [[ "${PV_VG:-}" == "$VG_NAME" ]] && IN_VG=1
+-        fi
+-    done < <(pvs --noheadings -o pv_name 2>/dev/null | tr -d ' ')
+-    [ "$IN_VG" -eq 1 ] && { echo "$DEV already in VG. Skipping."; continue; }
+-
++    bl_require idle "$DEV"
+     TRAN=$(lsblk -dno TRAN "$DEV" 2>/dev/null || echo "unknown")
+     ROTA=$(lsblk -dno ROTA "$DEV" 2>/dev/null || echo "1")
+     if [[ "$DEV_NAME" == nvme* ]]; then
+@@ -336,129 +260,111 @@ while IFS= read -r line; do
+     else
+         CLASS=10
+     fi
++    [ "$CLASS" -eq 10 ] || HAS_BOOT_LAYOUT=1
+     DRIVES+=("$DEV|$CLASS")
+-done < /tmp/blacklogic-selected-drives
++done < "$BLACKLOGIC_RUN_DIR/selected"
++[ "${#DRIVES[@]}" -gt 0 ] || fail "No drives selected."
+ 
+-[ "${#DRIVES[@]}" -eq 0 ] && {
+-    if blkid -s TYPE -o value "/dev/$VG_NAME/blacklogic" 2>/dev/null | grep -q btrfs; then
+-        echo "No unclaimed drives to format."
+-        exit 0
+-    else
+-        echo "Root LV invalid; recreating..."
+-        lvchange -ay "$VG_NAME/blacklogic" 2>/dev/null || true
+-        if lvs "$VG_NAME/blacklogic" &>/dev/null; then lvremove -f "$VG_NAME/blacklogic" 2>/dev/null || true; fi
+-        if lvcreate -V "$NEW_SIZE" --thinpool "$POOL_NAME" -n "blacklogic" "$VG_NAME" 2>/dev/null; then
+-            lvchange -ay "$VG_NAME/blacklogic"
+-            if mkfs.btrfs -f "/dev/$VG_NAME/blacklogic"; then
+-                mkdir -p /tmp/blacklogic-mnt
+-                mount "/dev/$VG_NAME/blacklogic" /tmp/blacklogic-mnt && { btrfs subvolume create /tmp/blacklogic-mnt/@ 2>/dev/null || true; umount /tmp/blacklogic-mnt; }
+-            fi
+-        else
+-            echo "Thin pool failed; purging VG to rebuild from scratch."
+-            vgchange -an "$VG_NAME" 2>/dev/null || true
+-            for pv in $(pvs --noheadings -o pv_name -S "vg_name=$VG_NAME" 2>/dev/null); do pvremove -ff -y "$pv" 2>/dev/null || true; done
+-            vgremove -f "$VG_NAME" 2>/dev/null || true
+-        fi
+-        exit 0
+-    fi
+-}
++# HDD-only installs need the same boot/EFI/recovery layout as a non-NVMe SSD.
++if [ "$HAS_BOOT_LAYOUT" -eq 0 ]; then
++    IFS='|' read -r FIRST_DISK _ <<< "${DRIVES[0]}"
++    DRIVES[0]="$FIRST_DISK|50"
++fi
++
++# Validate every selected disk, including space for the GPT backup, before wipefs.
++for D in "${DRIVES[@]}"; do
++    IFS='|' read -r DEV CLASS <<< "$D"
++    bl_require idle "$DEV"
++    SIZE=$(blockdev --getsize64 "$DEV") || fail "Cannot determine size of $DEV."
++    [[ "$SIZE" =~ ^[0-9]+$ && "${#SIZE}" -le 18 ]] || fail "Invalid disk size for $DEV."
++    case "$CLASS" in
++        10) POOL_START_MIB=1 ;;
++        50) POOL_START_MIB=$SURGERY_END_MIB ;;
++        100) POOL_START_MIB=$NVME_SWAP_END_MIB ;;
++        *) fail "Unknown disk layout for $DEV." ;;
++    esac
++    MIN_BYTES=$(((POOL_START_MIB + STARTING_POOL_GIB * 1024 + 1) * MIB_BYTES))
++    [ "$SIZE" -ge "$MIN_BYTES" ] || fail "$DEV is too small for its layout: need at least $MIN_BYTES bytes including GPT reserve. No disks were modified."
++    disk_healthy "$DEV" || warn "$DEV failed health check."
++done
++
++printf 'The following disks will be erased:\n'
++for D in "${DRIVES[@]}"; do printf '  %s\n' "${D%%|*}"; done
++printf 'Type ERASE to confirm, or anything else to cancel: '
++read -r -t 300 CONFIRM < /dev/tty || { echo "Formatting canceled."; exit 2; }
++[ "$CONFIRM" = ERASE ] || { echo "Formatting canceled."; exit 2; }
+ 
+ SUCCESS=0
+ for D in "${DRIVES[@]}"; do
+     IFS='|' read -r DEV CLASS <<< "$D"
+     echo "Formatting unclaimed drive $DEV (class $CLASS)..."
+ 
+-    # Unmount any stale mounts on this device
+-    for mp in $(lsblk -n -o MOUNTPOINT "$DEV" 2>/dev/null); do
+-        [ -n "$mp" ] && [ "$mp" != "/" ] && umount -l "$mp" 2>/dev/null || true
+-    done
+-    swapoff "$DEV" 2>/dev/null || true
+-    for p in $(lsblk -n -o NAME "$DEV" 2>/dev/null); do
+-        [ -n "$p" ] && swapoff "/dev/$p" 2>/dev/null || true
+-    done
+-
+-    fuser -k -9 "$DEV" 2>/dev/null || true
+-    for p in $(lsblk -n -o NAME "$DEV" 2>/dev/null); do fuser -k -9 "/dev/$p" 2>/dev/null || true; done
+-    for vg in black_pool black_surgery surgery_vg; do
+-        if vgs "$vg" &>/dev/null; then
+-            for pv in $(pvs --noheadings -o pv_name -S "vg_name=$vg" 2>/dev/null); do
+-                [ -z "$pv" ] && continue
+-                if [[ "$pv" == "$DEV"* ]]; then
+-                    vgchange -an "$vg" 2>/dev/null || true
+-                    vgremove -f "$vg" 2>/dev/null || true
+-                fi
+-            done
+-        fi
+-    done
+-    for p in $(lsblk -n -o NAME "$DEV" 2>/dev/null); do dmsetup remove "/dev/$p" 2>/dev/null || true; done
+-    for vg in black_pool black_surgery surgery_vg; do
+-        if vgs "$vg" &>/dev/null; then
+-            for pv in $(pvs --noheadings -o pv_name -S "vg_name=$vg" 2>/dev/null); do
+-                [ -z "$pv" ] && continue
+-                [[ "$pv" == "$DEV"* ]] && { vgchange -an "$vg" 2>/dev/null || true; vgremove -f "$vg" 2>/dev/null || true; break; }
+-            done
+-        fi
+-    done
+-    pvremove -ff -y "$DEV" 2>/dev/null || true
+-    for p in $(lsblk -n -o NAME "$DEV" 2>/dev/null); do pvremove -ff -y "/dev/$p" 2>/dev/null || true; done
++    # Refuse live ancestry and in-use devices rather than killing holders or removing VGs.
++    bl_require idle "$DEV"
++    FORMAT_STARTED=1
+     clear_foreign_signatures "$DEV"
+     sleep 1
+-    partprobe "" 2>/dev/null || true
++    partprobe "$DEV" 2>/dev/null || true
+     blockdev --rereadpt "$DEV" 2>/dev/null || true
+ 
+     if ! parted -s "$DEV" unit MiB mklabel gpt 2>/dev/null; then
+         echo "parted mklabel failed on $DEV; retrying after signature clear."
++        bl_require idle "$DEV"
+         clear_foreign_signatures "$DEV"
+         sleep 2
+-        parted -s "$DEV" unit MiB mklabel gpt 2>/dev/null || { echo "parted mklabel failed on $DEV; skipping."; continue; }
++        parted -s "$DEV" unit MiB mklabel gpt 2>/dev/null || fail "parted mklabel failed on $DEV."
+     fi
+     sleep 1
+ 
+     PS=""
+-    [[ "$DEV" == *nvme* ]] && PS="p"
++    [[ "$DEV" =~ [0-9]$ ]] && PS="p"
+ 
+     if [ "$CLASS" -eq 10 ]; then
+-        parted -s "$DEV" unit MiB mkpart black_pool 1MiB "${STARTING_POOL_GIB}MiB" >/dev/null 2>&1 || { echo "Failed creating pool partition on $DEV"; continue; }
++        parted -s "$DEV" unit MiB mkpart black_pool 1MiB "$((1 + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { fail "Failed creating pool partition on $DEV."; }
+         LVM_PART="${DEV}${PS}1"
+     else
+-        parted -s "$DEV" unit MiB mkpart black_boot 1MiB 1025MiB >/dev/null 2>&1 || { echo "Failed creating boot partition on $DEV"; continue; }
+-        parted -s "$DEV" unit MiB mkpart black_EFI 1025MiB 1537MiB >/dev/null 2>&1 || { echo "Failed creating EFI partition on $DEV"; continue; }
+-        parted -s "$DEV" set 2 esp on 2>/dev/null || true
+-        parted -s "$DEV" unit MiB mkpart black_surgery 1537MiB 5121MiB >/dev/null 2>&1 || { echo "Failed creating surgery partition on $DEV"; continue; }
++        parted -s "$DEV" unit MiB mkpart black_boot 1MiB 1025MiB >/dev/null 2>&1 || { fail "Failed creating boot partition on $DEV."; }
++        parted -s "$DEV" unit MiB mkpart black_EFI 1025MiB 1537MiB >/dev/null 2>&1 || { fail "Failed creating EFI partition on $DEV."; }
++        parted -s "$DEV" set 2 esp on || fail "Cannot mark EFI partition on $DEV."
++        parted -s "$DEV" unit MiB mkpart black_surgery 1537MiB "${SURGERY_END_MIB}MiB" >/dev/null 2>&1 || { fail "Failed creating surgery partition on $DEV."; }
+         HAS_SWAP=$(lsblk -n -o LABEL "$DEV" 2>/dev/null | grep -c "BLACK-SWAP" || true)
+         if [ "$CLASS" -eq 100 ] && [ "$HAS_SWAP" -eq 0 ]; then
+-            parted -s "$DEV" unit MiB mkpart black_swap 5121MiB 13313MiB >/dev/null 2>&1 || { echo "Failed creating swap partition on $DEV"; continue; }
+-            mkswap -L "black_swap" "${DEV}${PS}4" >/dev/null 2>&1 || true
+-            parted -s "$DEV" unit MiB mkpart black_pool 13313MiB "$((13313 + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { echo "Failed creating pool partition on $DEV"; continue; }
++            parted -s "$DEV" unit MiB mkpart black_swap "${SURGERY_END_MIB}MiB" "${NVME_SWAP_END_MIB}MiB" >/dev/null 2>&1 || { fail "Failed creating swap partition on $DEV."; }
++            wait_for_partition "${DEV}${PS}4" "$MAX_PART_WAIT" || fail "Swap partition missing on $DEV."
++            bl_require partition "${DEV}${PS}4"
++            mkswap -L "black_swap" "${DEV}${PS}4" || fail "Cannot format swap on $DEV."
++            parted -s "$DEV" unit MiB mkpart black_pool "${NVME_SWAP_END_MIB}MiB" "$((NVME_SWAP_END_MIB + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { fail "Failed creating pool partition on $DEV."; }
+             LVM_PART="${DEV}${PS}5"
+         else
+-            parted -s "$DEV" unit MiB mkpart black_pool 5121MiB "$((5121 + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { echo "Failed creating pool partition on $DEV"; continue; }
++            parted -s "$DEV" unit MiB mkpart black_pool "${SURGERY_END_MIB}MiB" "$((SURGERY_END_MIB + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { fail "Failed creating pool partition on $DEV."; }
+             LVM_PART="${DEV}${PS}4"
+         fi
++        for n in 1 2 3; do
++            wait_for_partition "${DEV}${PS}${n}" "$MAX_PART_WAIT" || fail "Missing partition on $DEV"
++        done
++        bl_require partition "${DEV}${PS}1" "${DEV}${PS}2" "${DEV}${PS}3"
+         if ! mkfs.btrfs -L black_boot -f "${DEV}${PS}1" >/dev/null 2>&1; then
+-            echo "Failed to format boot partition on $DEV"
+-            continue
++            fail "Failed to format boot partition on $DEV."
+         fi
+         if ! mkfs.fat -F32 -n "BLACK-EFI" "${DEV}${PS}2" >/dev/null 2>&1; then
+-            echo "Failed to format EFI partition on $DEV"
+-            continue
++            fail "Failed to format EFI partition on $DEV."
+         fi
+         if ! pvcreate -ff -y "${DEV}${PS}3" 2>/dev/null; then
+-            echo "Failed to create PV on surgery partition $DEV"
+-            continue
++            fail "Failed to create recovery PV on $DEV."
+         fi
+         if vgs black_surgery &>/dev/null; then
+-            vgextend black_surgery "${DEV}${PS}3" 2>/dev/null || true
++            bl_require_vg black_surgery
++            vgextend black_surgery "${DEV}${PS}3" || fail "Cannot extend recovery VG on $DEV."
+         else
+-            vgcreate black_surgery "${DEV}${PS}3" 2>/dev/null || true
++            vgcreate black_surgery "${DEV}${PS}3" || fail "Cannot create recovery VG on $DEV."
+         fi
+     fi
+ 
+     if ! wait_for_partition "$LVM_PART" "$MAX_PART_WAIT"; then
+-        echo "Partition node missing: $LVM_PART"
+-        continue
++        fail "Partition node missing: $LVM_PART."
+     fi
+ 
++    bl_require partition "$LVM_PART"
+     SERIAL=$(lsblk -no SERIAL "$DEV" 2>/dev/null | head -n1 | tr -d ' ' || true)
+     [ -z "$SERIAL" ] && SERIAL="$DEV_NAME"
+     PV_UUID=$(make_uuid "${SERIAL}-${LVM_PART}")
+@@ -470,7 +376,7 @@ for D in "${DRIVES[@]}"; do
+         echo "pvcreate with UUID failed on $LVM_PART; retrying with random UUID."
+         pvcreate -ff -y "$LVM_PART" 2>/dev/null && pv_ok=1
+     fi
+-    [ "$pv_ok" -eq 0 ] && { echo "pvcreate failed on $LVM_PART"; continue; }
++    [ "$pv_ok" -eq 0 ] && { fail "pvcreate failed on $LVM_PART."; }
+ 
+     # Label PV as black_driveN (lowest unassigned number starting at 0)
+     DRIVE_NUM=0
+@@ -478,25 +384,26 @@ for D in "${DRIVES[@]}"; do
+ ' | grep -qx "black_drive${DRIVE_NUM}"; do
+         DRIVE_NUM=$((DRIVE_NUM + 1))
+     done
+-    pvchange --addtag "black_drive${DRIVE_NUM}" "$LVM_PART" 2>/dev/null || true
++    pvchange --addtag "black_drive${DRIVE_NUM}" "$LVM_PART" || fail "Cannot tag $LVM_PART."
+ 
+-    pvresize "$LVM_PART" 2>/dev/null || true
++    pvresize "$LVM_PART" || fail "Cannot resize $LVM_PART."
+ 
+     if vgs "$VG_NAME" &>/dev/null; then
+-        vgs --noheadings -o pv_name "$VG_NAME" 2>/dev/null | grep -q "\[unknown\]" && vgreduce --removemissing --force "$VG_NAME" 2>/dev/null || true
+-        vgextend "$VG_NAME" "$LVM_PART" 2>/dev/null || { echo "vgextend failed for $LVM_PART"; continue; }
++        bl_require_vg "$VG_NAME"
++        vgextend "$VG_NAME" "$LVM_PART" 2>/dev/null || { fail "vgextend failed for $LVM_PART."; }
+     else
+-        vgcreate "$VG_NAME" "$LVM_PART" 2>/dev/null || { echo "vgcreate failed for $LVM_PART"; continue; }
++        vgcreate "$VG_NAME" "$LVM_PART" 2>/dev/null || { fail "vgcreate failed for $LVM_PART."; }
+     fi
+     sleep 1
+ 
++    bl_require_vg "$VG_NAME"
+     # Create the thin pool sized to fill the VG (leave room for metadata).
+     # Only create once; on later drives grow it to consume newly added space.
+     if ! lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
+-        lvcreate --type thin-pool -l 95%VG -c "$CHUNK_SIZE" -n "$POOL_NAME" "$VG_NAME" 2>/dev/null || { echo "lvcreate thin-pool failed"; continue; }
++        lvcreate --type thin-pool -l 95%VG -c "$CHUNK_SIZE" -n "$POOL_NAME" "$VG_NAME" 2>/dev/null || { fail "lvcreate thin-pool failed on $DEV."; }
+     else
+         # Grow existing pool to absorb space from newly added PVs.
+-        lvextend -l +100%FREE "$VG_NAME/$POOL_NAME" 2>/dev/null || true
++        lvextend -l +100%FREE "$VG_NAME/$POOL_NAME" || fail "Could not grow thin pool after adding $DEV."
+     fi
+ 
+     # Create the root LV only if missing or lacking a btrfs signature.
+@@ -507,7 +414,7 @@ for D in "${DRIVES[@]}"; do
+     fi
+     if [ "$ROOT_OK" -eq 0 ]; then
+         lvchange -ay "$VG_NAME/blacklogic" 2>/dev/null || true
+-        if lvs "$VG_NAME/blacklogic" &>/dev/null; then lvremove -f "$VG_NAME/blacklogic" 2>/dev/null || true; fi
++        if lvs "$VG_NAME/blacklogic" &>/dev/null; then fail "Existing root is not verified as Btrfs; refusing to replace it."; fi
+         # Size the root LV to fit inside the thin pool (90% of pool data size).
+         POOL_GIB=$(lvs --noheadings -o lv_size --units g "$VG_NAME/$POOL_NAME" 2>/dev/null | tr -dc '0-9' || echo 0)
+         ROOT_SIZE="$NEW_SIZE"
+@@ -518,27 +425,32 @@ for D in "${DRIVES[@]}"; do
+             if [ "${NEW_GIB:-0}" -gt "$ROOT_MAX" ]; then ROOT_SIZE="${ROOT_MAX}G"; fi
+         fi
+         if ! lvcreate -V "$ROOT_SIZE" --thinpool "$POOL_NAME" -n "blacklogic" "$VG_NAME" 2>/dev/null; then
+-            echo "lvcreate root LV failed on $DEV"
+-            continue
++            fail "lvcreate root LV failed on $DEV."
+         fi
+         lvchange -ay "$VG_NAME/blacklogic" 2>/dev/null || true
++        bl_require device "/dev/$VG_NAME/blacklogic"
+         if ! mkfs.btrfs -f "/dev/$VG_NAME/blacklogic" >/dev/null 2>&1; then
+-            echo "mkfs.btrfs failed on $DEV"
+-            continue
++            fail "mkfs.btrfs failed on $DEV."
+         fi
+-        mkdir -p /tmp/blacklogic-mnt 2>/dev/null || true
+-        if mount "/dev/$VG_NAME/blacklogic" /tmp/blacklogic-mnt 2>/dev/null; then
+-            btrfs subvolume create /tmp/blacklogic-mnt/@ 2>/dev/null || true
+-            umount /tmp/blacklogic-mnt 2>/dev/null || true
++        temp_mount="$BLACKLOGIC_RUN_DIR/root"
++        mkdir -p "$temp_mount"
++        bl_require tree "$temp_mount"
++        mount "/dev/$VG_NAME/blacklogic" "$temp_mount" || fail "Cannot mount the new root filesystem."
++        if ! btrfs subvolume create "$temp_mount/@"; then
++            umount "$temp_mount" || true
++            fail "Cannot create the root subvolume."
+         fi
++        umount "$temp_mount" || fail "Cannot unmount the temporary root filesystem."
+     fi
+     # Create blacksurgery LV in black_surgery VG
+     if vgs black_surgery &>/dev/null && ! lvs black_surgery/blacksurgery &>/dev/null; then
+-        lvcreate -L 4G -n blacksurgery black_surgery 2>/dev/null || true
+-        mkfs.btrfs -f "/dev/black_surgery/blacksurgery" >/dev/null 2>&1 || true
++        bl_require_vg black_surgery
++        lvcreate -L 4G -n blacksurgery black_surgery || fail "Cannot create the recovery volume."
++        bl_require device /dev/black_surgery/blacksurgery
++        mkfs.btrfs -f /dev/black_surgery/blacksurgery || fail "Cannot format the recovery volume."
+     fi
+     # Save boot and EFI partition paths for install stage (first drive with these partitions)
+-    if [ "$CLASS" -ne 10 ] && [ -z "${EFI_PART_SAVED:-}" ]; then
++    if [ "$CLASS" -ne 10 ] && [ "$EFI_PART_SAVED" -eq 0 ]; then
+         EFI_PART="${DEV}${PS}2"
+         BOOT_PART="${DEV}${PS}1"
+         echo "EFI_PART=$EFI_PART" >> "$STATE_FILE"
+@@ -552,57 +464,5 @@ done
+ 
+ [ "$SUCCESS" -eq 0 ] && { echo "No drives formatted."; exit 1; }
+ 
+-# Reconciliation pass: ensure every selected drive's LVM partition is a member
+-# of black_pool. A drive skipped mid-loop (e.g. a transient failure) would
+-# otherwise leave its partition bare and unused.
+-RECONCILED=0
+-if [ -f /tmp/blacklogic-selected-drives ]; then
+-    while IFS= read -r entry; do
+-        [ -z "$entry" ] && continue
+-        SEL_NAME="${entry%%|*}"
+-        [ -z "$SEL_NAME" ] && continue
+-        [[ "$SEL_NAME" == "$LIVE_DRIVE" ]] && continue
+-        SEL_DEV="/dev/$SEL_NAME"
+-        [ -b "$SEL_DEV" ] || continue
+-
+-        # Find the LVM partition on this disk: either an LVM2_member, or a
+-        # partition labeled black_pool that was never initialized (bare).
+-        LVM_P=""
+-        BARE_P=""
+-        for p in $(lsblk -ln -o NAME "$SEL_DEV" 2>/dev/null); do
+-            [ -z "$p" ] && continue
+-            if blkid -s TYPE -o value "/dev/$p" 2>/dev/null | grep -q LVM2_member; then
+-                LVM_P="/dev/$p"
+-                break
+-            fi
+-            if [ -z "$BARE_P" ] && blkid -s PARTLABEL -o value "/dev/$p" 2>/dev/null | grep -qx "black_pool"; then
+-                BARE_P="/dev/$p"
+-            fi
+-        done
+-        # Prefer an existing PV; otherwise initialize the bare labeled partition.
+-        if [ -z "$LVM_P" ] && [ -n "$BARE_P" ]; then
+-            echo "Reconciling: initializing bare partition $BARE_P as PV..."
+-            pvcreate -ff -y "$BARE_P" 2>/dev/null && LVM_P="$BARE_P" || true
+-        fi
+-        [ -z "$LVM_P" ] && continue
+-
+-        # Already a member of black_pool?
+-        PV_VG=$(pvs --noheadings -o vg_name "$LVM_P" 2>/dev/null | tr -d ' ' || true)
+-        if [ "$PV_VG" = "$VG_NAME" ]; then
+-            continue
+-        fi
+-
+-        echo "Reconciling: adding $LVM_P to $VG_NAME..."
+-        pvcreate -ff -y "$LVM_P" 2>/dev/null || true
+-        vgextend "$VG_NAME" "$LVM_P" 2>/dev/null && RECONCILED=1 || true
+-    done < /tmp/blacklogic-selected-drives
+-fi
+-
+-# If we reconciled new PVs, grow the thin pool to use the added space.
+-if [ "$RECONCILED" -eq 1 ] && lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
+-    lvextend -l +100%FREE "$VG_NAME/$POOL_NAME" 2>/dev/null || true
+-    echo "Thin pool grown after reconciliation."
+-fi
+-
+-echo "Format complete. Most drive space left unpartitioned for agent-driven expansion."
+-exit 0
+\ No newline at end of file
++echo "Format complete. No unselected devices were enrolled by reconciliation."
++exit 0
+diff --git a/blacklogic-03-install.sh b/blacklogic-03-install.sh
+index c3c0eb5..eee87b8 100755
+--- a/blacklogic-03-install.sh
++++ b/blacklogic-03-install.sh
+@@ -7,6 +7,8 @@ done
+ [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+ [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+ require_root
++source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
++bl_storage_init
+ ensure_tools mkfs.fat mkfs.btrfs parted btrfs arch-chroot wget tar zstd mount umount 2>/dev/null || true
+ 
+ VG_NAME="black_pool"
+@@ -14,93 +16,134 @@ POOL_NAME="black_pool"
+ POOL_VOL_NAME="blacklogic"
+ MOUNT_DIR="/mnt/blackarch"
+ LOG_FILE="/var/log/blacklogic.log"
+-STATE_FILE="/tmp/blacklogic-state"
++STATE_FILE=$(bl_state_path) || exit 20
+ 
+ log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
+ warn() { echo "[$(date +%H:%M:%S)] WARNING: $*" >&2; }
+ fail() { echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
++# Stage 3 exit codes are consumed directly by blacklogic.sh, not parsed from logs.
++stage_fail() { local status="$1"; shift; echo "FATAL: $*" >&2; exit "$status"; }
++source "$SCRIPT_DIR/blacklogic-install-recovery.sh" || fail "Could not load Stage 3 recovery helpers."
+ 
+-[ -f "$STATE_FILE" ] && source "$STATE_FILE"
++bl_require tree "$MOUNT_DIR"
++bl_require_vg "$VG_NAME"
+ 
+-vgscan >/dev/null 2>&1 || true
+ vgchange -ay "$VG_NAME" >/dev/null 2>&1 || true
+ udevadm settle >/dev/null 2>&1 || true
+ sleep 1
+ 
+ ROOT_PATH="/dev/$VG_NAME/$POOL_VOL_NAME"
+-[ -b "$ROOT_PATH" ] || { echo "Root LV not found: $ROOT_PATH"; exit 1; }
++[ -b "$ROOT_PATH" ] || stage_fail 20 "Root LV not found: $ROOT_PATH"
+ 
+-EFI_PART="${EFI_PART:-}"
+-BOOT_PART="${BOOT_PART:-}"
++EFI_PART=$(bl_state_get EFI_PART) || exit 20
++BOOT_PART=$(bl_state_get BOOT_PART) || exit 20
+ 
+ if [ -z "$EFI_PART" ]; then
+-    EFI_PART=$(blkid -t LABEL="black_EFI" -o device 2>/dev/null | head -n1)
+-    [ -z "$EFI_PART" ] && EFI_PART=$(blkid -t LABEL="BLACK-EFI" -o device 2>/dev/null | head -n1)
++    EFI_PART=$(bl_safe_label black_EFI BLACK-EFI) || stage_fail 23 "No unique safe EFI partition found."
+ fi
+ if [ -z "$BOOT_PART" ]; then
+-    BOOT_PART=$(blkid -t LABEL="black_boot" -o device 2>/dev/null | head -n1)
++    BOOT_PART=$(bl_safe_label black_boot) || stage_fail 23 "No unique safe boot partition found."
+ fi
++bl_require filesystem "$ROOT_PATH" "$BOOT_PART" "$EFI_PART"
+ 
+ log "Root: $ROOT_PATH | Boot: ${BOOT_PART:-none} | EFI: ${EFI_PART:-none}"
+ 
+ mkdir -p "$MOUNT_DIR"
+ if ! mountpoint -q "$MOUNT_DIR"; then
+-    if ! mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR" 2>/dev/null; then
+-        # Root LV has no btrfs (or no @ subvolume) - (re)create it.
+-        echo "Root LV missing btrfs/@ subvolume; (re)creating on $ROOT_PATH..."
+-        mkfs.btrfs -f "$ROOT_PATH" || { echo "Root mkfs failed."; exit 1; }
+-        mount -o compress=zstd:3 "$ROOT_PATH" "$MOUNT_DIR" || { echo "Root mount failed."; exit 1; }
+-        btrfs subvolume create "$MOUNT_DIR/@" 2>/dev/null || true
+-        umount "$MOUNT_DIR" 2>/dev/null || true
+-        mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR" || { echo "Root mount failed."; exit 1; }
+-    fi
++    mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR" ||
++        stage_fail 20 "Unable to mount $ROOT_PATH subvolume @ at $MOUNT_DIR; existing data was not reformatted."
+ fi
++root_source=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR") || stage_fail 20 "Target root is not mounted."
++[ "${root_source%%\[*}" -ef "$ROOT_PATH" ] || stage_fail 20 "Target root mount is not $ROOT_PATH."
++bl_require tree "$MOUNT_DIR"
++# Never extract or run a chroot across a previously mounted, unrelated boot tree.
++for item in boot boot/efi; do
++    if mountpoint -q "$MOUNT_DIR/$item"; then
++        expected="$BOOT_PART"
++        [ "$item" != boot/efi ] || expected="$EFI_PART"
++        mounted=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR/$item") || stage_fail 20 "Mount disappeared at $item."
++        [ "${mounted%%\[*}" -ef "$expected" ] || stage_fail 20 "Unexpected existing mount at $item."
++    fi
++done
+ 
+ if [ ! -f "$MOUNT_DIR/etc/os-release" ]; then
+     log "Bootstrapping Arch base..."
+-    wget -q -O /tmp/bootstrap.tar.zst https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst || { echo "Download failed."; exit 1; }
+-    tar -I zstd -xpf /tmp/bootstrap.tar.zst -C "$MOUNT_DIR" --strip-components=1 || { echo "Extract failed."; exit 1; }
+-    cp /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf" 2>/dev/null || true
++    bootstrap_url="${BOOTSTRAP_URL:-https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst}"
++    bootstrap_file=$(mktemp) || fail "Could not create bootstrap archive temp file."
++    trap 'rm -f -- "$bootstrap_file"' EXIT
++    timeout -k 5s 20m wget --timeout=30 --tries=1 -O "$bootstrap_file" "$bootstrap_url"
++    download_status=$?
++    case "$download_status" in
++        0) ;;
++        4|124) stage_fail 21 "Bootstrap download transport failed or timed out (exit $download_status)." ;;
++        *) fail "Bootstrap download failed (exit $download_status); check TLS, server response, and local storage." ;;
++    esac
++    tar -I zstd -xpf "$bootstrap_file" -C "$MOUNT_DIR" --strip-components=1 || fail "Bootstrap archive extraction failed."
++    rm -f -- "$bootstrap_file"
++    trap - EXIT
++    bl_require tree "$MOUNT_DIR"
++    cp --remove-destination /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf" 2>/dev/null || true
+     # Add BlackArch repository
+-    arch-chroot "$MOUNT_DIR" /bin/bash -c '
+-        curl -s https://blackarch.org/strap.sh -o /tmp/strap.sh 2>/dev/null || wget -q -O /tmp/strap.sh https://blackarch.org/strap.sh
++    timeout -k 5s 5m arch-chroot "$MOUNT_DIR" /bin/bash -c '
++        curl -fsS --max-time 30 https://blackarch.org/strap.sh -o /tmp/strap.sh || wget --timeout=15 --tries=1 -q -O /tmp/strap.sh https://blackarch.org/strap.sh || exit 1
+         chmod +x /tmp/strap.sh
+         /tmp/strap.sh || echo "BlackArch strap skipped (keyring unavailable)"
+     ' 2>/dev/null || true
+ fi
+ 
++bl_require tree "$MOUNT_DIR"
+ if [ -n "$BOOT_PART" ] && [ -b "$BOOT_PART" ]; then
+     mkdir -p "$MOUNT_DIR/boot"
+-    mountpoint -q "$MOUNT_DIR/boot" || mount "$BOOT_PART" "$MOUNT_DIR/boot" || { echo "Boot mount failed."; exit 1; }
++    mountpoint -q "$MOUNT_DIR/boot" || mount "$BOOT_PART" "$MOUNT_DIR/boot" || stage_fail 20 "Boot mount failed: $BOOT_PART"
+ fi
+ if [ -n "$EFI_PART" ] && [ -b "$EFI_PART" ]; then
++    bl_require tree "$MOUNT_DIR"
+     mkdir -p "$MOUNT_DIR/boot/efi"
+-    mountpoint -q "$MOUNT_DIR/boot/efi" || mount "$EFI_PART" "$MOUNT_DIR/boot/efi" || { echo "EFI mount failed."; exit 1; }
+-    mountpoint -q "$MOUNT_DIR/boot/efi" || { echo "CRITICAL: EFI not mounted."; exit 1; }
++    mountpoint -q "$MOUNT_DIR/boot/efi" || mount "$EFI_PART" "$MOUNT_DIR/boot/efi" || stage_fail 20 "EFI mount failed: $EFI_PART"
++    mountpoint -q "$MOUNT_DIR/boot/efi" || stage_fail 20 "EFI not mounted: $EFI_PART"
+     log "EFI verified mounted: $EFI_PART"
+ fi
+ 
+ for d in dev proc sys run; do
+-    mountpoint -q "$MOUNT_DIR/$d" || mount --bind "/$d" "$MOUNT_DIR/$d" || { echo "Bind mount $d failed."; exit 1; }
++    mountpoint -q "$MOUNT_DIR/$d" || mount --bind "/$d" "$MOUNT_DIR/$d" || stage_fail 20 "Bind mount $d failed."
+ done
+ 
++verify_efi_mount() {
++    local efi_source
++    [ -n "$EFI_PART" ] && [ -b "$EFI_PART" ] || stage_fail 23 "No EFI block device was found."
++    efi_source=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR/boot/efi") || stage_fail 23 "EFI mount is missing."
++    [ "$efi_source" -ef "$EFI_PART" ] || stage_fail 23 "Unexpected EFI source: $efi_source (expected $EFI_PART)."
++    [ "$(findmnt -n -o FSTYPE --mountpoint "$MOUNT_DIR/boot/efi")" = vfat ] || stage_fail 23 "EFI mount is not vfat."
++    case ",$(findmnt -n -o OPTIONS --mountpoint "$MOUNT_DIR/boot/efi")," in
++        *,rw,*) ;;
++        *) stage_fail 23 "EFI filesystem is not mounted writable; not forcing a remount." ;;
++    esac
++}
++verify_efi_mount
++verify_boot_mount || stage_fail 23 "Unexpected or missing mount at target /boot."
++
++bl_require tree "$MOUNT_DIR"
++
+ # Interactive system configuration
+ echo "=== System Configuration ==="
+ 
+ # Hostname
+ echo "Enter hostname (default: blackarch):"
+-read -r HOSTNAME_INPUT < /dev/tty
++read -r -t 300 HOSTNAME_INPUT < /dev/tty || stage_fail 2 "Console input canceled or timed out."
+ HOSTNAME=${HOSTNAME_INPUT:-blackarch}
++[[ "$HOSTNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || stage_fail 24 "Invalid hostname."
+ 
+ # Username
+ echo "Enter username for the primary user (default: user):"
+-read -r USERNAME_INPUT < /dev/tty
++read -r -t 300 USERNAME_INPUT < /dev/tty || stage_fail 2 "Console input canceled or timed out."
+ USERNAME=${USERNAME_INPUT:-user}
++[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || stage_fail 24 "Invalid username."
+ 
+ # Timezone
+ echo "Enter timezone (default: UTC, e.g. America/New_York):"
+-read -r TIMEZONE_INPUT < /dev/tty
++read -r -t 300 TIMEZONE_INPUT < /dev/tty || stage_fail 2 "Console input canceled or timed out."
+ TIMEZONE=${TIMEZONE_INPUT:-UTC}
++[[ "$TIMEZONE" =~ ^[a-zA-Z0-9_+/-]+$ && "$TIMEZONE" != /* ]] || stage_fail 24 "Invalid timezone."
+ 
+ # Display Manager selection
+ echo "Select display manager:"
+@@ -109,7 +152,7 @@ echo "  2) SDDM (KDE Display Manager)"
+ echo "  3) LightDM (Light Display Manager)"
+ echo "  4) LXDM (LXDE Display Manager)"
+ echo "  5) None (no display manager)"
+-read -r -p "Choice [1-5]: " DM_CHOICE < /dev/tty
++read -r -t 300 -p "Choice [1-5]: " DM_CHOICE < /dev/tty || stage_fail 2 "Console input canceled or timed out."
+ case "$DM_CHOICE" in
+     1) DM_PACKAGE="gdm" ;;
+     2) DM_PACKAGE="sddm" ;;
+@@ -129,7 +172,7 @@ echo "  5) LXDE"
+ echo "  6) i3 (tiling)"
+ echo "  7) Sway (Wayland tiling)"
+ echo "  8) Hyprland (Wayland tiling)"
+-read -r -p "Choice [1-8]: " DE_CHOICE < /dev/tty
++read -r -t 300 -p "Choice [1-8]: " DE_CHOICE < /dev/tty || stage_fail 2 "Console input canceled or timed out."
+ case "$DE_CHOICE" in
+     1) DE_PACKAGE="" ;;
+     2) DE_PACKAGE="xfce4 xfce4-goodies" ;;
+@@ -144,49 +187,29 @@ esac
+ 
+ # SSH setup
+ echo "Set up SSH server? (y/n, default: y):"
+-read -r SSH_INPUT < /dev/tty
++read -r -t 300 SSH_INPUT < /dev/tty || stage_fail 2 "Console input canceled or timed out."
+ case "${SSH_INPUT:-y}" in
+     [Yy]*|[Yy][Ee][Ss]*) SETUP_SSH="yes" ;;
+     *) SETUP_SSH="no" ;;
+ esac
+ 
+-# Save configuration to state file
+-echo "HOSTNAME=$HOSTNAME" >> "$STATE_FILE"
+-echo "USERNAME=$USERNAME" >> "$STATE_FILE"
+-echo "TIMEZONE=$TIMEZONE" >> "$STATE_FILE"
+-echo "DM_PACKAGE=$DM_PACKAGE" >> "$STATE_FILE"
+-echo "DE_PACKAGE=\"$DE_PACKAGE\"" >> "$STATE_FILE"
+-echo "SETUP_SSH=$SETUP_SSH" >> "$STATE_FILE"
+-
++bl_require tree "$MOUNT_DIR"
+ # Pre-configure mirrorlist on host side (will be copied to chroot)
+ mkdir -p "$MOUNT_DIR/etc/pacman.d"
+ printf 'Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\nServer = https://mirrors.edge.kernel.org/archlinux/$repo/os/$arch\nServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > "$MOUNT_DIR/etc/pacman.d/mirrorlist"
+ 
+-if [ ! -f "$MOUNT_DIR/etc/os-release" ]; then
+-    log "Bootstrapping Arch base..."
+-    wget -q -O /tmp/bootstrap.tar.zst https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst || { echo "Download failed."; exit 1; }
+-    tar -I zstd -xpf /tmp/bootstrap.tar.zst -C "$MOUNT_DIR" --strip-components=1 || { echo "Extract failed."; exit 1; }
+-    cp /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf" 2>/dev/null || true
+-    # Add BlackArch repository
+-    arch-chroot "$MOUNT_DIR" /bin/bash -c '
+-        curl -s https://blackarch.org/strap.sh -o /tmp/strap.sh 2>/dev/null || wget -q -O /tmp/strap.sh https://blackarch.org/strap.sh
+-        chmod +x /tmp/strap.sh
+-        /tmp/strap.sh || echo "BlackArch strap skipped (keyring unavailable)"
+-    ' 2>/dev/null || true
+-fi
+-
+ # Always initialize pacman and install packages (idempotent with --needed)
+ log "Initializing pacman..."
+-arch-chroot "$MOUNT_DIR" /bin/bash -c '
++timeout -k 15s 10m arch-chroot "$MOUNT_DIR" /bin/bash -ec '
+     pacman-key --init
+     pacman-key --populate archlinux
+     pacman -Sy --noconfirm archlinux-keyring
+-' || { echo "pacman init failed."; exit 1; }
++' || stage_fail 22 "Pacman initialization failed or timed out."
+ 
+ log "Installing core packages..."
+ # Load firmware list
+ FIRMWARE_PKGS="linux-firmware"
+-if [ -f "$STATE_FILE.firmware" ]; then
++if [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE.firmware" ]; then
+     FIRMWARE_PKGS=$(cat "$STATE_FILE.firmware" | tr '\n' ' ')
+ fi
+ 
+@@ -206,7 +229,12 @@ BASE_PKGS="$BASE_PKGS openssh rsync"
+ [ -n "$DE_PACKAGE" ] && BASE_PKGS="$BASE_PKGS $DE_PACKAGE"
+ 
+ # Server tools
+-BASE_PKGS="$BASE_PKGS nginx apache postgresql redis mongodb"
++BASE_PKGS="$BASE_PKGS nginx apache postgresql redis"
++if arch-chroot "$MOUNT_DIR" pacman -Si mongodb >/dev/null 2>&1; then
++    BASE_PKGS="$BASE_PKGS mongodb"
++else
++    warn "Optional mongodb package is unavailable in the configured repositories; skipping it."
++fi
+ 
+ # Container/VM tools
+ BASE_PKGS="$BASE_PKGS docker podman qemu libvirt virt-manager"
+@@ -247,48 +275,12 @@ BASE_PKGS="$BASE_PKGS rofi dmenu wofi"
+ # Desktop utilities
+ BASE_PKGS="$BASE_PKGS xdg-utils xdg-user-dirs"
+ 
+-# Install everything in small chunks with retries.
+-# A single monolithic transaction (2+ GiB) times out on slow mirrors and
+-# --noconfirm does not answer group/provider selection prompts, so we:
+-#   - feed empty lines to accept defaults (group=all, provider=1)
+-#   - install in chunks so one failure does not abort everything
+-#   - retry each chunk, refreshing mirrors between attempts
+-#   - disable the download timeout so large packages can finish
+-printf '%s\n' $BASE_PKGS > "$MOUNT_DIR/tmp/blacklogic-pkgs.txt"
+-arch-chroot "$MOUNT_DIR" /bin/bash -c '
+-    set -u
+-    PKGS_FILE=/tmp/blacklogic-pkgs.txt
+-    mapfile -t ALL < <(tr " " "\n" < "$PKGS_FILE" | grep -v "^$" | sort -u)
+-    total=${#ALL[@]}
+-    echo ">>> Package list contains $total entries."
+-    chunk=25
+-    failed=""
+-    i=0
+-    while [ $i -lt $total ]; do
+-        batch=("${ALL[@]:$i:$chunk}")
+-        i=$((i + chunk))
+-        ok=0
+-        for attempt in 1 2 3; do
+-            echo ">>> Installing packages $((i-chunk+1))..$((i)) of $total (attempt $attempt)"
+-            if yes "" | pacman -S --noconfirm --needed --disable-download-timeout "${batch[@]}"; then
+-                ok=1
+-                break
+-            fi
+-            echo "!!! Chunk failed (attempt $attempt). Refreshing mirrors..."
+-            reflector --country-mirror --latest 10 --protocol https --save /etc/pacman.d/mirrorlist 2>/dev/null || true
+-            pacman -Syy --noconfirm 2>/dev/null || true
+-        done
+-        if [ $ok -ne 1 ]; then
+-            failed="$failed ${batch[*]}"
+-        fi
+-    done
+-    if [ -n "$failed" ]; then
+-        echo "!!! The following packages failed to install after retries:"
+-        for p in $failed; do echo "    - $p"; done
+-        exit 1
+-    fi
+-    echo ">>> All $total packages installed."
+-' || { echo "Package install failed."; exit 1; }
++# Use bounded batches; recovery applies only to the failed operation.
++mapfile -t package_targets < <(printf '%s\n' $BASE_PKGS | sort -u)
++[ "${#package_targets[@]}" -gt 0 ] || stage_fail 22 "Package list is empty."
++for (( i=0; i<${#package_targets[@]}; i+=25 )); do
++    install_package_targets "${package_targets[@]:$i:25}" || stage_fail 22 "Package batch could not be installed."
++done
+ 
+ # Verification gate: confirm the critical stack is actually present.
+ # A previous bug let pacman return success without installing the DE/DM/X
+@@ -297,24 +289,31 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c '
+ log "Verifying critical packages..."
+ CRITICAL="linux linux-firmware lvm2 btrfs-progs grub efibootmgr mkinitcpio networkmanager $DM_PACKAGE $DE_PACKAGE xorg-server mesa"
+ MISSING=""
++critical_target_installed() {
++    local target="$1" members
++    local -a group_packages
++    arch-chroot "$MOUNT_DIR" pacman -Qq -- "$target" >/dev/null 2>&1 && return 0
++    # Xfce, GNOME and LXDE can be repository groups rather than package names.
++    members=$(arch-chroot "$MOUNT_DIR" pacman -Sgq -- "$target" 2>/dev/null) || return 1
++    [ -n "$members" ] || return 1
++    mapfile -t group_packages <<< "$members"
++    arch-chroot "$MOUNT_DIR" pacman -Qq -- "${group_packages[@]}" >/dev/null 2>&1
++}
+ for pkg in $CRITICAL; do
+-    [ -z "$pkg" ] && continue
+-    if ! arch-chroot "$MOUNT_DIR" /bin/bash -c "pacman -Q $pkg >/dev/null 2>&1"; then
+-        echo "MISSING critical package: $pkg - installing explicitly..."
+-        arch-chroot "$MOUNT_DIR" /bin/bash -c "yes \"\" | pacman -S --noconfirm --needed --disable-download-timeout $pkg" 2>&1 | tail -3 || true
++    if ! critical_target_installed "$pkg"; then
++        echo "MISSING critical target: $pkg - installing explicitly..."
++        install_package_targets "$pkg" || stage_fail 22 "Could not repair missing critical package target: $pkg"
++        critical_target_installed "$pkg" || MISSING="$MISSING $pkg"
+     fi
+ done
+-for pkg in $CRITICAL; do
+-    [ -z "$pkg" ] && continue
+-    arch-chroot "$MOUNT_DIR" /bin/bash -c "pacman -Q $pkg >/dev/null 2>&1" || MISSING="$MISSING $pkg"
+-done
+ if [ -n "$MISSING" ]; then
+     echo "CRITICAL: install incomplete. Missing packages:$MISSING"
+     echo "The system will NOT be rebooted. Fix network/mirrors and re-run."
+-    exit 1
++    exit 22
+ fi
+ log "Critical package verification passed."
+ 
++[ -f "$MOUNT_DIR/usr/share/zoneinfo/$TIMEZONE" ] || stage_fail 24 "Timezone is not available in target."
+ log "Configuring system..."
+ arch-chroot "$MOUNT_DIR" /bin/bash -c "
+     echo '$HOSTNAME' > /etc/hostname
+@@ -323,8 +322,6 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c "
+     echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen
+     locale-gen
+     echo 'LANG=en_US.UTF-8' > /etc/locale.conf
+-    systemctl enable NetworkManager
+-    systemctl enable sshd
+     systemctl enable nftables
+     systemctl enable chronyd
+     systemctl enable fail2ban
+@@ -333,26 +330,10 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c "
+     printf 'activation {\n thin_pool_autoextend_threshold = 70\n thin_pool_autoextend_percent = 20\n}\n' >> /etc/lvm/lvm.conf
+     sed -i 's/^MODULES=.*/MODULES=(btrfs)/' /etc/mkinitcpio.conf
+     sed -i 's/^HOOKS=.*/HOOKS=(base udev autodetect modconf block lvm2 filesystems keyboard)/' /etc/mkinitcpio.conf
+-" || { echo "Config failed."; exit 1; }
+-
+-# Verify essential units were actually enabled; create the wants symlinks
+-# manually if `systemctl enable` was a no-op inside the chroot. This is the
+-# most common reason a freshly installed system has no network at first boot.
+-log "Verifying enabled services..."
+-for svc in NetworkManager sshd nftables chronyd fail2ban; do
+-    if [ ! -f "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/${svc}.service" ] && \
+-       [ ! -f "$MOUNT_DIR/etc/systemd/system/${svc}.service" ]; then
+-        warn "$svc not enabled; creating symlink manually."
+-        mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
+-        ln -sf "/usr/lib/systemd/system/${svc}.service" "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/${svc}.service" 2>/dev/null || true
+-    fi
+-done
+-# NetworkManager must be enabled for the installed system to get network.
+-if [ ! -f "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/NetworkManager.service" ] && \
+-   [ ! -f "$MOUNT_DIR/etc/systemd/system/NetworkManager.service" ]; then
+-    mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
+-    ln -sf /usr/lib/systemd/system/NetworkManager.service "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/NetworkManager.service" 2>/dev/null || true
+-fi
++" || stage_fail 24 "System configuration failed."
++
++# Verify the installed system, not the live host or a hand-made symlink.
++enable_target_service networkmanager NetworkManager.service || stage_fail 24 "Could not verify NetworkManager in target."
+ 
+ # Create user
+ if [ "$USERNAME" != "root" ]; then
+@@ -363,37 +344,14 @@ if [ "$USERNAME" != "root" ]; then
+     " || warn "User creation failed."
+ fi
+ 
+-# Enable display manager if selected, and switch the default target to
+-# graphical so the DM actually starts at boot (enabling the unit alone is
+-# not enough - the default target stays multi-user.target otherwise).
++# A requested display manager must be enabled in the installed system.
+ if [ -n "$DM_PACKAGE" ]; then
+-    DM_OK=0
+-    # Ensure the DM package is actually installed before enabling it.
+-    if arch-chroot "$MOUNT_DIR" /bin/bash -c "pacman -Q $DM_PACKAGE >/dev/null 2>&1"; then
+-        DM_OK=1
+-    else
+-        echo "DM package $DM_PACKAGE not installed; installing..."
+-        arch-chroot "$MOUNT_DIR" /bin/bash -c "yes '' | pacman -S --noconfirm --needed --disable-download-timeout $DM_PACKAGE" && DM_OK=1 || true
+-    fi
+-    if [ "$DM_OK" -eq 1 ]; then
+-        arch-chroot "$MOUNT_DIR" /bin/bash -c "
+-            systemctl enable ${DM_PACKAGE}.service
+-            systemctl set-default graphical.target
+-        " || warn "DM enable failed."
+-        # Verify the display-manager symlink and default target were written.
+-        if [ -f "$MOUNT_DIR/etc/systemd/system/display-manager.service" ] && [ -f "$MOUNT_DIR/etc/systemd/system/default.target" ]; then
+-            log "Display manager $DM_PACKAGE enabled; default target = graphical."
+-        else
+-            warn "DM verification failed - creating symlinks manually."
+-            ln -sf "/usr/lib/systemd/system/${DM_PACKAGE}.service" "$MOUNT_DIR/etc/systemd/system/display-manager.service" 2>/dev/null || true
+-            ln -sf /usr/lib/systemd/system/graphical.target "$MOUNT_DIR/etc/systemd/system/default.target" 2>/dev/null || true
+-        fi
+-    else
+-        warn "Could not enable $DM_PACKAGE; system will boot to console."
+-        ln -sf /usr/lib/systemd/system/multi-user.target "$MOUNT_DIR/etc/systemd/system/default.target" 2>/dev/null || true
+-    fi
++    enable_target_service "$DM_PACKAGE" "$DM_PACKAGE.service" || stage_fail 24 "Could not verify $DM_PACKAGE in target."
++    systemctl --root="$MOUNT_DIR" set-default graphical.target || stage_fail 24 "Could not set graphical.target."
++    [ "$(systemctl --root="$MOUNT_DIR" get-default)" = graphical.target ] || stage_fail 24 "Target is not configured for graphical boot."
+ fi
+ 
++bl_require tree "$MOUNT_DIR"
+ # Generate fstab
+ log "Generating fstab..."
+ udevadm settle 2>/dev/null || true
+@@ -440,50 +398,26 @@ if grep -q "mirror.rackspace.com" "$MOUNT_DIR/etc/pacman.d/mirrorlist" 2>/dev/nu
+ fi
+ 
+ log "Installing GRUB..."
+-# Ensure mirrorlist and pacman.conf are set BEFORE chroot
+-mkdir -p "$MOUNT_DIR/etc/pacman.d"
+-printf 'Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\nServer = https://mirrors.edge.kernel.org/archlinux/$repo/os/$arch\nServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > "$MOUNT_DIR/etc/pacman.d/mirrorlist"
+-grep -q "^\\[core\\]" "$MOUNT_DIR/etc/pacman.conf" || printf "\n[core]\nInclude = /etc/pacman.d/mirrorlist\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n" >> "$MOUNT_DIR/etc/pacman.conf"
+-
+-# Export DM_PACKAGE so the chroot can see it (single-quoted heredoc doesn't expand outer vars)
+-export DM_PACKAGE
+-
+-arch-chroot "$MOUNT_DIR" /bin/bash -c '
+-    pacman-key --init
+-    pacman-key --populate archlinux
+-    pacman -Sy --noconfirm
+-    # Install lvm2, btrfs-progs, mkinitcpio, linux-firmware BEFORE mkinitcpio (needed for lvm2 hook and microcode)
+-    pacman -S --noconfirm --needed lvm2 btrfs-progs mkinitcpio linux-firmware || exit 1
+-    pacman -S --noconfirm grub efibootmgr || exit 1
+-    [ -r /boot/vmlinuz-linux ] || { echo "Kernel not readable, reinstalling..."; pacman -S --noconfirm --overwrite \* linux linux-firmware || exit 1; }
+-    [ -r /boot/vmlinuz-linux ] || { echo "CRITICAL: kernel missing or unreadable."; exit 1; }
+-    sed -i "s/^MODULES=.*/MODULES=(btrfs)/" /etc/mkinitcpio.conf
+-    sed -i "s/^HOOKS=.*/HOOKS=(base udev autodetect modconf block lvm2 filesystems keyboard)/" /etc/mkinitcpio.conf
+-    mkinitcpio -P || exit 1
+-    pacman -Q grub >/dev/null 2>&1 || { echo "CRITICAL: grub package not installed."; exit 1; }
+-    grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=BlackArch --removable --recheck || exit 1
++bl_require tree "$MOUNT_DIR"
++bl_require filesystem "$ROOT_PATH" "$BOOT_PART" "$EFI_PART"
++verify_efi_mount
++verify_boot_mount || stage_fail 23 "Unexpected or missing mount at target /boot."
++recover_boot_artifact /boot/vmlinuz-linux linux || stage_fail 23 "Kernel missing after package repair."
++recover_boot_artifact /usr/lib/grub/x86_64-efi/modinfo.sh grub || stage_fail 23 "GRUB EFI platform files missing after package repair."
++
++target_timed 15m mkinitcpio -P || stage_fail 23 "mkinitcpio failed or timed out."
++[ -s "$MOUNT_DIR/boot/initramfs-linux.img" ] || stage_fail 23 "Kernel initramfs missing after mkinitcpio."
++install_efi_loader || stage_fail 23 "GRUB EFI loader installation did not verify."
++
++target_timed 5m /bin/bash -ec '
+     sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"rd.lvm.vg=black_pool rd.lvm.lv=black_pool/black_pool rd.lvm.lv=black_pool/blacklogic\"|" /etc/default/grub
+     grep -q "^GRUB_CMDLINE_LINUX=" /etc/default/grub || echo "GRUB_CMDLINE_LINUX=\"rd.lvm.vg=black_pool rd.lvm.lv=black_pool/black_pool rd.lvm.lv=black_pool/blacklogic\"" >> /etc/default/grub
+-    grub-mkconfig -o /boot/grub/grub.cfg || exit 1
+-    # Put BlackArch first in UEFI boot order
+-    BA=$(efibootmgr 2>/dev/null | grep -i blackarch | head -1 | grep -o "Boot[0-9A-Fa-f]*" | head -1 | sed "s/Boot//")
+-    ORDER=$(efibootmgr 2>/dev/null | sed -n "s/BootOrder: //p" | tr "," "\n" | grep -v "^$BA$" | paste -sd, -)
+-    if [ -n "$BA" ]; then efibootmgr -o "$BA${ORDER:+,$ORDER}" 2>/dev/null || true; fi
+-    echo "root:blackarch" | chpasswd
+-' || { echo "GRUB install failed."; exit 1; }
+-
+-if [ ! -f "$MOUNT_DIR/boot/efi/EFI/BlackArch/grubx64.efi" ] && [ ! -f "$MOUNT_DIR/boot/efi/EFI/BOOT/BOOTX64.EFI" ]; then
+-    echo "CRITICAL: grubx64.efi missing on EFI partition."
+-    exit 1
+-fi
+-log "grubx64.efi verified."
+-
+-if [ -f "$MOUNT_DIR/boot/efi/EFI/BlackArch/grubx64.efi" ]; then
+-    mkdir -p "$MOUNT_DIR/boot/efi/EFI/BOOT"
+-    cp "$MOUNT_DIR/boot/efi/EFI/BlackArch/grubx64.efi" "$MOUNT_DIR/boot/efi/EFI/BOOT/BOOTX64.EFI"
+-    [ -f "$MOUNT_DIR/boot/efi/EFI/BOOT/BOOTX64.EFI" ] || { echo "CRITICAL: BOOTX64.EFI copy failed."; exit 1; }
+-    log "BOOTX64.EFI verified."
+-fi
++    grub-mkconfig -o /boot/grub/grub.cfg
++    grub-script-check /boot/grub/grub.cfg
++' || stage_fail 23 "GRUB configuration generation or syntax validation failed."
++[ -s "$MOUNT_DIR/boot/grub/grub.cfg" ] || stage_fail 23 "Generated grub.cfg is missing."
++log "GRUB configuration and removable EFI loader verified."
++arch-chroot "$MOUNT_DIR" /bin/bash -o pipefail -c 'echo "root:blackarch" | chpasswd' || stage_fail 24 "Root account setup failed."
+ 
+ # Setup snapper for Btrfs snapshots
+ arch-chroot "$MOUNT_DIR" /bin/bash -c '
+@@ -537,4 +471,4 @@ if [ "$SETUP_SSH" = "yes" ]; then
+ fi
+ 
+ log "Install complete."
+-exit 0
+\ No newline at end of file
++exit 0
+diff --git a/blacklogic-04-aftermath.sh b/blacklogic-04-aftermath.sh
+index 26e7b66..3511105 100755
+--- a/blacklogic-04-aftermath.sh
++++ b/blacklogic-04-aftermath.sh
+@@ -7,6 +7,13 @@ for _src in "${ZSH_SOURCE:-}" "${BASH_SOURCE:-}" "${KSH_SOURCE:-}" "$0"; do
+ done
+ [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+ [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
++require_root
++source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
++bl_storage_init
++bl_require tree "$MOUNT_DIR"
++ROOT_PATH="/dev/$VG_NAME/blacklogic"
++bl_require_vg "$VG_NAME"
++bl_require filesystem "$ROOT_PATH"
+ ensure_tools lvs mount umount arch-chroot modprobe swapon mkswap 2>/dev/null || true
+ log() { echo "[$(date +%H:%M:%S)] $*"; }
+ echo "=== Stage 4: Aftermath ==="
+@@ -15,7 +22,8 @@ echo "=== Stage 4: Aftermath ==="
+ echo "Configuring ZRAM..."
+ modprobe zram 2>/dev/null || { echo "WARNING: Failed to load zram module"; }
+ sleep 0.5
+-if [ -e /dev/zram0 ] && ! swapon --show 2>/dev/null | grep -q "/dev/zram0"; then
++if [ -b /dev/zram0 ] && [ "$(lsblk -dn -o KNAME /dev/zram0)" = zram0 ] &&
++    [ "$(readlink -f /sys/class/block/zram0)" = /sys/devices/virtual/block/zram0 ] && ! swapon --show 2>/dev/null | grep -q "/dev/zram0"; then
+     TOTAL_RAM_KB=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+     ZRAM_SIZE=$(( (TOTAL_RAM_KB * 1024) / 2 ))
+     echo "$ZRAM_SIZE" > /sys/block/zram0/disksize 2>/dev/null || { echo "WARNING: Failed to set zram disksize"; }
+@@ -27,22 +35,22 @@ sleep 0.5
+ 
+ # --- Section 2: Mount root if needed ---
+ if ! mountpoint -q "$MOUNT_DIR"; then
+-    ROOT_LV=$(lvs --noheadings -o lv_name "$VG_NAME" 2>/dev/null | grep -v "$POOL_NAME" | grep -v "\[" | head -n1 | tr -d ' ' || true)
+-    [ -z "$ROOT_LV" ] && { echo "No root LV."; exit 1; }
+     mkdir -p "$MOUNT_DIR"
+-    if ! mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "/dev/$VG_NAME/$ROOT_LV" "$MOUNT_DIR"; then
+-        if ! mount "/dev/$VG_NAME/$ROOT_LV" "$MOUNT_DIR"; then
++    if ! mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR"; then
++        if ! mount "$ROOT_PATH" "$MOUNT_DIR"; then
+             echo "Failed to mount root LV"
+             exit 1
+         fi
+     fi
+ fi
+-[ ! -f "$MOUNT_DIR/etc/os-release" ] && { echo "OS missing."; umount -R "$MOUNT_DIR" 2>/dev/null; exit 1; }
+-
+ # --- Section 3: Post-install script ---
++bl_require tree "$MOUNT_DIR"
++source_device=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR") || bl_storage_die 'no target root in aftermath'
++[ "${source_device%%\[*}" -ef "$ROOT_PATH" ] || bl_storage_die 'unexpected target root in aftermath'
++[ -f "$MOUNT_DIR/etc/os-release" ] || { echo "OS missing."; exit 1; }
+ if [ -f /usr/local/bin/black_aftermath.sh ]; then
+     cp /usr/local/bin/black_aftermath.sh "$MOUNT_DIR/root/black_aftermath.sh"
+-    if ! arch-chroot "$MOUNT_DIR" /bin/bash -c "bash /root/black_aftermath.sh"; then
++    if ! arch-chroot "$MOUNT_DIR" /usr/bin/env BLACKLOGIC_AFTER_GUARD=1 /bin/bash /root/black_aftermath.sh; then
+         echo "WARNING: Aftermath script had errors."
+     fi
+ fi
+@@ -64,4 +72,4 @@ if ! umount -R "$MOUNT_DIR" 2>/dev/null; then
+ fi
+ sleep 2
+ reboot
+-exit 0
+\ No newline at end of file
++exit 0
+diff --git a/blacklogic-ensure-tools.sh b/blacklogic-ensure-tools.sh
+index 9e92809..1f05d89 100755
+--- a/blacklogic-ensure-tools.sh
++++ b/blacklogic-ensure-tools.sh
+@@ -1,9 +1,7 @@
+ #!/bin/bash
+ # Shared dependency installer for BlackLogic
+ # Usage: ensure_tools <cmd1> <cmd2> ...
+-# Primary fallback: network install via pacman/apt/dnf/yum
+-# Secondary fallback: USB device search for installable packages
+-# Only fails if all methods are exhausted
++# Network installation via pacman/apt/dnf/yum; no automatic USB mounts.
+ 
+ ensure_tools() {
+     local missing=()
+@@ -26,28 +24,8 @@ ensure_tools() {
+         yum install -y "${missing[@]}" 2>/dev/null && return 0
+     fi
+ 
+-    # Secondary: USB device search
+-    for usb in /dev/sd* /dev/sr*; do
+-        [ -b "$usb" ] || continue
+-        mkdir -p /tmp/usbtool 2>/dev/null
+-        mount "$usb" /tmp/usbtool 2>/dev/null || continue
+-        for pkg in /tmp/usbtool/*; do
+-            [ -f "$pkg" ] || continue
+-            case "$pkg" in
+-                *.pkg.tar.zst|*.pkg.tar.xz)
+-                    pacman -U --noconfirm "$pkg" 2>/dev/null && { umount /tmp/usbtool 2>/dev/null; return 0; }
+-                    ;;
+-                *.deb)
+-                    dpkg -i "$pkg" 2>/dev/null && { umount /tmp/usbtool 2>/dev/null; return 0; }
+-                    ;;
+-                *.rpm)
+-                    rpm -i "$pkg" 2>/dev/null && { umount /tmp/usbtool 2>/dev/null; return 0; }
+-                    ;;
+-            esac
+-        done
+-        umount /tmp/usbtool 2>/dev/null || true
+-    done
+-
++    # Never mount arbitrary disks to search for dependencies. Install missing
++    # tools manually from trusted media when the package repositories are unavailable.
+     echo "FATAL: Could not install: ${missing[*]}" >&2
+     return 1
+ }
+diff --git a/blacklogic-fix-drives.sh b/blacklogic-fix-drives.sh
+index 94a04d4..3cf382f 100755
+--- a/blacklogic-fix-drives.sh
++++ b/blacklogic-fix-drives.sh
+@@ -1,85 +1,19 @@
+ #!/bin/bash
+ set -Eeuo pipefail
+-SCRIPT_DIR=""
+-for _src in "${ZSH_SOURCE:-}" "${BASH_SOURCE:-}" "${KSH_SOURCE:-}" "$0"; do
+-    [ -n "$_src" ] && [ -f "$_src" ] && { SCRIPT_DIR="$(cd "$(dirname "$_src")" && pwd)"; break; }
+-done
+-[ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+-[ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
++SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++source "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+ require_root
+-ensure_tools wipefs parted fuser blockdev pvcreate vgcreate vgextend lvcreate lvs vgs pvs pvremove dmsetup partprobe mdadm zpool dmraid 2>/dev/null || true
+-
+-VG_NAME="black_pool"
+-echo "=== FIXER: Drives ==="
+-
+-# Kill any processes holding block devices
+-for dev in /dev/sd* /dev/nvme* /dev/hd*; do
+-    [ -b "$dev" ] && fuser -k -9 "$dev" 2>/dev/null || true
+-done
+-sleep 1
+-
+-# Deactivate and remove ALL relevant VGs
+-for vg in "$VG_NAME" black_surgery surgery_vg; do
+-    if vgs "$vg" &>/dev/null; then
+-        vgchange -an "$vg" 2>/dev/null || true
+-        sleep 1
+-        vgremove -f "$vg" 2>/dev/null || true
+-        for dm in $(dmsetup ls 2>/dev/null | grep -i "$vg" | cut -f1); do
+-            [ -n "$dm" ] && dmsetup remove "$dm" 2>/dev/null || true
+-        done
+-    fi
+-done
+-sleep 1
+-
+-# Clear foreign signatures on all non-live drives
+-LIVE_PART=$(findmnt -n -o SOURCE / 2>/dev/null | sed 's/\[.*//' || true)
+-LIVE_DRIVE=""
+-if [ -n "${LIVE_PART:-}" ]; then
+-    LIVE_DRIVE=$(lsblk -no PKNAME "$LIVE_PART" 2>/dev/null | head -n1 || true)
+-    [ -n "${LIVE_DRIVE:-}" ] || LIVE_DRIVE=$(basename "$LIVE_PART" 2>/dev/null | sed 's/[0-9]*$//' || true)
++source "$SCRIPT_DIR/blacklogic-storage.sh"
++bl_storage_init
++if [ "$#" -lt 2 ] || [ "$1" != --wipe-signatures ]; then
++    echo "Usage: $0 --wipe-signatures /dev/whole-disk [...] (destructive)" >&2
++    exit 2
+ fi
+-
+-for dev in /dev/sd* /dev/nvme* /dev/hd*; do
+-    [ -b "$dev" ] || continue
+-    DEV_NAME=$(basename "$dev")
+-    [[ "$DEV_NAME" == "$LIVE_DRIVE" ]] && continue
+-    lsblk -n -o MOUNTPOINT "$dev" 2>/dev/null | grep -q "/" && continue
+-    echo "Clearing signatures on $dev..."
+-
+-    # Unmount any stale mounts
+-    for mp in $(lsblk -n -o MOUNTPOINT "$dev" 2>/dev/null); do
+-        [ -n "$mp" ] && [ "$mp" != "/" ] && umount -l "$mp" 2>/dev/null || true
+-    done
+-    swapoff "$dev" 2>/dev/null || true
+-    for p in $(lsblk -n -o NAME "$dev" 2>/dev/null); do
+-        [ -n "$p" ] && swapoff "/dev/$p" 2>/dev/null || true
+-    done
+-
+-    fuser -k -9 "$dev" 2>/dev/null || true
+-    for p in $(lsblk -n -o NAME "$dev" 2>/dev/null); do
+-        fuser -k -9 "/dev/$p" 2>/dev/null || true
+-    done
+-
+-    for p in $(lsblk -n -o NAME "$dev" 2>/dev/null); do
+-        [ -n "$p" ] && dmsetup remove "/dev/$p" 2>/dev/null || true
+-    done
+-    pvremove -ff -y "$dev" 2>/dev/null || true
+-    for p in $(lsblk -n -o NAME "$dev" 2>/dev/null); do
+-        [ -n "$p" ] && pvremove -ff -y "/dev/$p" 2>/dev/null || true
+-    done
+-    mdadm --zero-superblock "$dev" 2>/dev/null || true
+-    zpool labelclear -f "$dev" 2>/dev/null || true
+-    dmraid -r -E "$dev" 2>/dev/null || true
+-    wipefs -a "$dev" 2>/dev/null || true
+-    dd if=/dev/zero of="$dev" bs=1M count=10 conv=fsync 2>/dev/null || true
+-    dd if=/dev/zero of="$dev" bs=1M seek=$(($(blockdev --getsz "$dev" 2>/dev/null || echo 0) / 2048 - 10)) count=10 conv=fsync 2>/dev/null || true
+-    partprobe "$dev" 2>/dev/null || true
+-    blockdev --rereadpt "$dev" 2>/dev/null || true
++shift
++# Validate the complete requested set before touching any member. Never remove VGs.
++bl_require idle "$@"
++for disk; do
++    bl_require idle "$disk"
++    wipefs --all -- "$disk"
++    partprobe "$disk"
+ done
+-
+-# Clean LVM cache
+-rm -f /run/lvm/lock/*.lock /etc/lvm/cache/.cache 2>/dev/null || true
+-udevadm settle 2>/dev/null || true
+-
+-echo "Drive fixer complete. Ready for re-format."
+-exit 0
+\ No newline at end of file
+diff --git a/blacklogic-fix-mount.sh b/blacklogic-fix-mount.sh
+index 1c2d766..66bd1b2 100755
+--- a/blacklogic-fix-mount.sh
++++ b/blacklogic-fix-mount.sh
+@@ -7,6 +7,8 @@ done
+ [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+ [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+ require_root
++source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
++bl_storage_init
+ ensure_tools vgscan vgchange lvs lvcreate mkfs.btrfs mount umount btrfs 2>/dev/null || true
+ 
+ VG_NAME="black_pool"
+@@ -15,25 +17,27 @@ MOUNT_DIR="/mnt/blackarch"
+ NEW_SIZE="64GiB"
+ CHUNK_SIZE="1G"
+ 
++bl_require tree "$MOUNT_DIR"
++bl_require_vg "$VG_NAME"
+ echo "=== FIXER: Mount ==="
+ if mountpoint -q "$MOUNT_DIR"; then
+     umount -R "$MOUNT_DIR" 2>/dev/null || true
+ fi
+ 
+-vgscan --mknodes >/dev/null 2>&1 || true
+ vgchange -ay "$VG_NAME" >/dev/null 2>&1 || true
+ udevadm settle >/dev/null 2>&1 || true
+ vgs "$VG_NAME" &>/dev/null || { echo "VG missing."; exit 1; }
+ 
+-ROOT_LV=$(lvs --noheadings -o lv_name "$VG_NAME" 2>/dev/null | grep -v "$POOL_NAME" | grep -v "\[" | head -n1 | tr -d ' ' || true)
+-if [ -n "${ROOT_LV:-}" ] && [ -b "/dev/$VG_NAME/$ROOT_LV" ]; then
++ROOT_LV="blacklogic"
++if lvs "$VG_NAME/$ROOT_LV" &>/dev/null; then
++    [ -b "/dev/$VG_NAME/$ROOT_LV" ] || { echo "Existing root LV is not active; refusing to recreate it."; exit 1; }
+     ROOT_FS=$(blkid -o value -s TYPE "/dev/$VG_NAME/$ROOT_LV" 2>/dev/null || true)
+     if [ "$ROOT_FS" = "btrfs" ]; then
+         echo "Existing Btrfs root LV is valid. Leaving it alone."
+         exit 0
+     fi
+     echo "Root LV exists but is not Btrfs; refusing to overwrite a healthy root."
+-    exit 0
++    exit 1
+ fi
+ 
+ if ! lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
+@@ -45,18 +49,18 @@ lvchange -ay "$VG_NAME/$POOL_NAME" 2>/dev/null || true
+ udevadm settle 2>/dev/null || true
+ sleep 1
+ 
+-lvcreate -V "$NEW_SIZE" --thinpool "$POOL_NAME" -n root "$VG_NAME" || { echo "Failed to create root LV"; exit 1; }
+-lvchange -ay "$VG_NAME/root" 2>/dev/null || true
++lvcreate -V "$NEW_SIZE" --thinpool "$POOL_NAME" -n "$ROOT_LV" "$VG_NAME" || { echo "Failed to create root LV"; exit 1; }
++lvchange -ay "$VG_NAME/$ROOT_LV" 2>/dev/null || true
+ udevadm settle 2>/dev/null || true
+ sleep 1
+ 
+-mkfs.btrfs -f "/dev/$VG_NAME/root" || { echo "Failed to format root LV"; exit 1; }
++bl_require device "/dev/$VG_NAME/$ROOT_LV"
++mkfs.btrfs -f "/dev/$VG_NAME/$ROOT_LV" || { echo "Failed to format root LV"; exit 1; }
+ mkdir -p "$MOUNT_DIR"
+-mount "/dev/$VG_NAME/root" "$MOUNT_DIR" || { echo "Failed to mount root LV"; exit 1; }
++mount "/dev/$VG_NAME/$ROOT_LV" "$MOUNT_DIR" || { echo "Failed to mount root LV"; exit 1; }
+ btrfs subvolume create "$MOUNT_DIR/@" 2>/dev/null || true
+ umount "$MOUNT_DIR" 2>/dev/null || true
+-ROOT_LV="root"
+ 
+ [ -b "/dev/$VG_NAME/$ROOT_LV" ] || { echo "Root device still invalid."; exit 1; }
+ echo "Mount fixer complete: /dev/$VG_NAME/$ROOT_LV"
+-exit 0
+\ No newline at end of file
++exit 0
+diff --git a/blacklogic-fix-network.sh b/blacklogic-fix-network.sh
+index 1e30fb3..206e937 100755
+--- a/blacklogic-fix-network.sh
++++ b/blacklogic-fix-network.sh
+@@ -7,9 +7,28 @@ done
+ [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+ [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+ require_root
++if [ "${1:-}" = --bootstrap ]; then
++    [ "$#" -eq 2 ] || exit 1
++    probe() { wget --spider --tries=1 --timeout=5 "$1"; }
++    probe "$2" && exit 0
++    # Do not install packages, rewrite mirrors, or start another network manager.
++    for service in NetworkManager.service systemd-networkd.service dhcpcd.service; do
++        if systemctl is-active --quiet "$service"; then
++            systemctl restart "$service" || exit 1
++            for attempt in 1 2 3; do
++                sleep 2
++                probe "$2" && exit 0
++            done
++            break
++        fi
++    done
++    echo "Bootstrap URL still unreachable; no retry authorized." >&2
++    exit 1
++fi
+ ensure_tools ping systemctl dhclient dhcpcd reflector 2>/dev/null || true
+ 
+-[ -f /tmp/blacklogic-state ] && . /tmp/blacklogic-state
++HOST_INIT=unknown
++[ ! -d /run/systemd/system ] || HOST_INIT=systemd
+ 
+ echo "=== FIXER: Network ==="
+ if ping -c1 -W3 archlinux.org &>/dev/null; then
+diff --git a/blacklogic-install-recovery.sh b/blacklogic-install-recovery.sh
+new file mode 100644
+index 0000000..6da0cc3
+--- /dev/null
++++ b/blacklogic-install-recovery.sh
+@@ -0,0 +1,128 @@
++# Stage 3 recovery helpers; sourced by blacklogic-03-install.sh.
++# Decisions use current command status/output and installed-system checks only.
++
++target_timed() {
++    local limit="$1"; shift
++    LC_ALL=C timeout -k 30s "$limit" arch-chroot "$MOUNT_DIR" "$@"
++}
++
++package_pacman() {
++    target_timed 45m /bin/bash -c 'yes "" | pacman "$@"; exit "${PIPESTATUS[1]}"' -- "$@"
++}
++
++package_download_failure() {
++    local diagnostic="$1" status="$2"
++    if grep -Eqi 'unable to lock database|could not lock database|db\.lck|signature|PGP|corrupt|conflicting files|could not satisfy dependencies|target not found|no space left|permission denied|read-only file system' <<< "$diagnostic"; then
++        echo stop
++    elif [ "$status" -eq 124 ] || grep -Eqi 'could not resolve (host|proxy)|failed to connect|connection timed out|operation too slow|network is unreachable' <<< "$diagnostic"; then
++        echo transport
++    elif grep -Eqi 'failed retrieving file.*\.pkg\.tar.*returned error: 404' <<< "$diagnostic"; then
++        echo stale-mirror
++    else
++        echo stop
++    fi
++}
++
++install_package_targets() {
++    local diagnostic status remedy
++    local -a options=(-S --noconfirm)
++    if [ "$1" = --repair ]; then
++        shift
++    else
++        options+=(--needed)
++    fi
++    printf '>>> Downloading package targets: %s\n' "$*"
++    if diagnostic=$(package_pacman "${options[@]}" --downloadonly -- "$@" 2>&1); then
++        printf '%s\n' "$diagnostic"
++    else
++        status=$?
++        printf '%s\n' "$diagnostic" >&2
++        if [ -e "$MOUNT_DIR/var/lib/pacman/db.lck" ]; then
++            echo 'Pacman database lock remains; stopping without removing it.' >&2
++            return "$status"
++        fi
++        remedy=$(package_download_failure "$diagnostic" "$status")
++        case "$remedy" in
++            transport)
++                if [ "${PACKAGE_NETWORK_RECOVERY_USED:-0}" -ne 0 ]; then
++                    echo 'Package network recovery already used in this run.' >&2
++                    return "$status"
++                fi
++                PACKAGE_NETWORK_RECOVERY_USED=1
++                echo 'Package transport failed. Checking the Arch repository endpoint before one download retry.'
++                timeout -k 5s 60s "$SCRIPT_DIR/blacklogic-fix-network.sh" --bootstrap \
++                    https://geo.mirror.pkgbuild.com/core/os/x86_64/core.db || return "$status"
++                package_pacman "${options[@]}" --downloadonly -- "$@" || return "$?"
++                ;;
++            stale-mirror)
++                if [ "${PACKAGE_SYNC_RECOVERY_USED:-0}" -ne 0 ]; then
++                    echo 'Package repository refresh already used in this run.' >&2
++                    return "$status"
++                fi
++                PACKAGE_SYNC_RECOVERY_USED=1
++                echo 'Mirror returned HTTP 404 for a package file. Refreshing and upgrading the target in one transaction.'
++                package_pacman -Syu "${options[@]:1}" -- "$@"
++                return "$?"
++                ;;
++            *)
++                echo 'No automatic package repair for this download error. Original diagnostic is above.' >&2
++                return "$status"
++                ;;
++        esac
++    fi
++    printf '>>> Installing downloaded package targets: %s\n' "$*"
++    # Never automatically repeat a transaction that may have started writing files.
++    package_pacman "${options[@]}" -- "$@"
++}
++
++enable_target_service() {
++    local package="$1" unit="$2"
++    if [ ! -f "$MOUNT_DIR/usr/lib/systemd/system/$unit" ]; then
++        echo "Target unit $unit is missing. Reinstalling its package ($package) once."
++        install_package_targets --repair "$package" || return 1
++        [ -f "$MOUNT_DIR/usr/lib/systemd/system/$unit" ] || return 1
++    fi
++    systemctl --root="$MOUNT_DIR" enable "$unit" &&
++        systemctl --root="$MOUNT_DIR" is-enabled --quiet "$unit"
++}
++
++verify_boot_mount() {
++    local source
++    if [ -n "$BOOT_PART" ]; then
++        source=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR/boot") || return 1
++        [ -b "$BOOT_PART" ] && [ "$source" -ef "$BOOT_PART" ]
++    else
++        # No separate /boot was selected; it must be a directory on target root.
++        ! mountpoint -q "$MOUNT_DIR/boot"
++    fi
++}
++
++recover_boot_artifact() {
++    local path="$1" package="$2"
++    if [ ! -s "$MOUNT_DIR$path" ]; then
++        echo "Missing boot component $path. Reinstalling its package ($package) once."
++        install_package_targets --repair "$package" || return 1
++        [ -s "$MOUNT_DIR$path" ] || return 1
++    fi
++}
++
++install_efi_loader() {
++    local status source_hash fallback_hash
++    local fallback="$MOUNT_DIR/boot/efi/EFI/BOOT/BOOTX64.EFI"
++    local named="$MOUNT_DIR/boot/efi/EFI/BlackArch/grubx64.efi"
++    local -a args=(--target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=BlackArch --no-nvram --recheck)
++    if target_timed 5m grub-install "${args[@]}" --removable; then
++        [ ! -s "$fallback" ] || return 0
++        echo 'GRUB reported success without the removable EFI binary; trying the named EFI installation.'
++    else
++        status=$?
++        echo "grub-install failed (exit $status); no permission, disk, or firmware assumptions made." >&2
++        return "$status"
++    fi
++    verify_efi_mount
++    target_timed 5m grub-install "${args[@]}" || return "$?"
++    [ -s "$named" ] || return 1
++    mkdir -p -- "${fallback%/*}" && cp -- "$named" "$fallback" || return 1
++    source_hash=$(sha256sum < "$named") && fallback_hash=$(sha256sum < "$fallback") &&
++        [ "$source_hash" = "$fallback_hash" ]
++}
+diff --git a/blacklogic-pool-agent.sh b/blacklogic-pool-agent.sh
+index a2fd01c..f96ab64 100755
+--- a/blacklogic-pool-agent.sh
++++ b/blacklogic-pool-agent.sh
+@@ -7,27 +7,24 @@ done
+ [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+ [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+ require_root
++source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
++bl_storage_init
+ ensure_tools lvs vgs lvextend pvcreate parted btrfs jq blockdev udevadm mount umount 2>/dev/null || true
+ 
+ VG_NAME="black_pool"
+ POOL_NAME="black_pool"
+ POOL_VOL_NAME="blacklogic"
+ MOUNT_DIR="/mnt/blackarch"
+-STATE_FILE="/tmp/blacklogic-state"
+ LOG_FILE="/var/log/blacklogic-pool-agent.log"
+ THRESHOLD="${POOL_AGENT_THRESHOLD:-70}"
+ META_THRESHOLD="${POOL_AGENT_META_THRESHOLD:-80}"
+ EXTEND_STEP_GIB="${POOL_AGENT_STEP:-32}"
+-LOCK_FILE="/tmp/blacklogic-pool-agent.lock"
+-MAX_PART_WAIT="30"
++LOCK_FILE="/run/lock/blacklogic-pool-agent.lock"
+ 
+ log() { echo "[$(date +%F_%T)] $*" | tee -a "$LOG_FILE"; }
+ warn() { echo "[$(date +%F_%T)] WARNING: $*" | tee -a "$LOG_FILE" >&2; }
+ fail() { echo "[$(date +%F_%T)] FATAL: $*" | tee -a "$LOG_FILE" >&2; exit 1; }
+ 
+-[ -f "$STATE_FILE" ] && source "$STATE_FILE"
+-export LIVE_DRIVE
+-
+ # Prevent concurrent execution
+ exec 9>"$LOCK_FILE"
+ if ! flock -n 9; then
+@@ -35,132 +32,41 @@ if ! flock -n 9; then
+     exit 0
+ fi
+ 
+-vgchange -ay "$VG_NAME" 2>/dev/null || true
+-udevadm settle 2>/dev/null || true
+-sleep 1
+-
+-if [ ! -b "/dev/$VG_NAME/$POOL_NAME" ] && [ ! -b "/dev/mapper/${VG_NAME}-${POOL_NAME}" ]; then
++if ! lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
+     log "Thin pool not found, nothing to manage."
+     exit 0
+ fi
+-
+-PRIMARY_DEV="${PRIMARY_DEV:-}"
+-[ -z "$PRIMARY_DEV" ] && PRIMARY_DEV=$(pvs --noheadings -o pv_name -S "vg_name=$VG_NAME" 2>/dev/null | head -n1 | tr -d ' ')
+-
+-clear_foreign_signatures() {
+-    local dev="$1"
+-    mdadm --zero-superblock "$dev" 2>/dev/null || true
+-    zpool labelclear -f "$dev" 2>/dev/null || true
+-    dmraid -r -E "$dev" 2>/dev/null || true
+-    wipefs -a "$dev" 2>/dev/null || true
+-}
+-
+-free_space_bytes() {
+-    local dev="$1" total last_end
+-    total=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
+-    last_end=$(parted -s "$dev" unit B print 2>/dev/null | awk '/^[[:space:]]*[0-9]+/{end=$3} END{gsub(/[^0-9]/,"",end); print end+0}')
+-    last_end=${last_end:-0}
+-    echo $((total - last_end))
+-}
+-
+-wait_for_partition() {
+-    local part="$1" max="$2" i=0
+-    while [ "$i" -lt "$max" ]; do
+-        [ -b "$part" ] && return 0
+-        udevadm settle 2>/dev/null || true
+-        partprobe "$(echo "$part" | sed 's/[0-9]*$//;s/p$//')" 2>/dev/null || true
+-        sleep 1
+-        i=$((i + 1))
+-    done
+-    return 1
+-}
+-
+-extend_pool_from() {
+-    local dev="$1" free_bytes need start_b end_b ps next_num np i
+-    free_bytes=$(free_space_bytes "$dev")
+-    need=$((EXTEND_STEP_GIB * 1024 * 1024 * 1024))
+-    [ "$free_bytes" -gt "$need" ] || return 1
+-
+-    start_b=$(parted -s "$dev" unit B print 2>/dev/null | awk '/^[[:space:]]*[0-9]+/{end=$3} END{gsub(/[^0-9]/,"",end); print end+0}')
+-    [ -z "$start_b" ] && start_b=2048
+-    end_b=$((start_b + need))
+-
+-    [[ "$dev" == *nvme* ]] && ps="p" || ps=""
+-    next_num=$(lsblk -n -o NAME "$dev" 2>/dev/null | grep -cE '[0-9]$' || echo 0)
+-    next_num=$((next_num + 1))
+-    np="${dev}${ps}${next_num}"
+-
+-    if ! parted -s "$dev" mkpart primary "pool-ext" "${start_b}B" "${end_b}B" 2>/dev/null; then
+-        return 1
+-    fi
+-    partprobe "$dev" 2>/dev/null || true
+-    udevadm settle 2>/dev/null || true
+-
+-    if ! wait_for_partition "$np" "$MAX_PART_WAIT"; then
+-        return 1
+-    fi
+-
+-    clear_foreign_signatures "$np"
+-    if ! pvcreate -y "$np" 2>/dev/null; then
+-        return 1
+-    fi
+-    if ! vgextend "$VG_NAME" "$np" 2>/dev/null; then
+-        pvremove -ff -y "$np" 2>/dev/null || true
+-        return 1
+-    fi
+-    if ! lvextend -L +"${EXTEND_STEP_GIB}G" "/dev/$VG_NAME/$POOL_NAME" 2>/dev/null; then
+-        return 1
+-    fi
+-    log "Extended pool by ${EXTEND_STEP_GIB}GiB using $np"
+-    return 0
+-}
++bl_require_vg "$VG_NAME"
++vgchange -ay "$VG_NAME" || fail "Could not activate $VG_NAME"
+ 
+ # Get pool usage
+ data_pct=0
+ meta_pct=0
+-if lvs "/dev/$VG_NAME/$POOL_NAME" &>/dev/null; then
++if lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
+     read -r data_pct meta_pct < <(lvs --noheadings -o data_percent,metadata_percent "/dev/$VG_NAME/$POOL_NAME" 2>/dev/null | awk '{gsub(/%/,"",$1); gsub(/%/,"",$2); print $1, $2}')
+ fi
+ data_pct=${data_pct:-0}
+ meta_pct=${meta_pct:-0}
+ log "Pool: data=${data_pct}% metadata=${meta_pct}% threshold=${THRESHOLD}%/${META_THRESHOLD}%"
+ 
+-if awk "BEGIN{exit !($data_pct >= $THRESHOLD || $meta_pct >= $META_THRESHOLD)}"; then
+-    log "Pool usage at/above threshold. Attempting extension..."
+-    if [ -n "$PRIMARY_DEV" ] && [ -b "$PRIMARY_DEV" ]; then
+-        if extend_pool_from "$PRIMARY_DEV"; then
+-            log "Pool extended from primary drive free space."
+-            exit 0
+-        fi
+-    fi
+-    for d in $(lsblk -J -b -o NAME,TYPE 2>/dev/null | jq -r '.blockdevices[]? | select(.type=="disk") | select(.name|startswith("zram")|not) | select(.name|startswith("loop")|not) | .name' 2>/dev/null); do
+-        dev="/dev/$d"
+-        [ "$dev" = "$PRIMARY_DEV" ] && continue
+-        lsblk -n -o MOUNTPOINT "$dev" 2>/dev/null | grep -q "/" && continue
+-        if extend_pool_from "$dev"; then
+-            log "Pool extended from $dev."
+-            exit 0
+-        fi
+-    done
+-    log "WARNING: No extendable space found. Pool may run out."
++# Never enroll a disk or edit a partition table in the background. Grow only
++# from extents already enrolled in the verified, current BlackLogic VG.
++if awk -v used="$meta_pct" -v limit="$META_THRESHOLD" 'BEGIN {exit !(used >= limit)}'; then
++    bl_require_vg "$VG_NAME"
++    lvextend --poolmetadatasize +1G "$VG_NAME/$POOL_NAME" || warn "Pool metadata could not grow from existing VG extents."
+ fi
+-
+-# Thin pool metadata LV check
+-META_LV="${POOL_NAME}_tmeta"
+-if lvs "$VG_NAME/$META_LV" &>/dev/null; then
+-    META_USED=$(lvs --noheadings -o data_percent "$VG_NAME/$META_LV" 2>/dev/null | tr -dc '0-9.' | head -c 6)
+-    META_USED=${META_USED:-0}
+-    if awk "BEGIN{exit !($META_USED >= $META_THRESHOLD)}"; then
+-        log "Metadata LV at ${META_USED}%. Extending metadata."
+-        if ! lvextend -L +1G "/dev/$VG_NAME/$META_LV" 2>/dev/null; then
+-            log "Metadata extend failed."
+-        fi
+-    fi
++if awk -v used="$data_pct" -v limit="$THRESHOLD" 'BEGIN {exit !(used >= limit)}'; then
++    bl_require_vg "$VG_NAME"
++    lvextend -L +"${EXTEND_STEP_GIB}G" "$VG_NAME/$POOL_NAME" || warn "Pool needs more authorized VG capacity; no disks were enrolled."
+ fi
+ 
+ # Root FS check
+ ROOT_PATH="/dev/$VG_NAME/$POOL_VOL_NAME"
+ if [ -b "$ROOT_PATH" ] && mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
++    bl_require tree "$MOUNT_DIR"
++    bl_require filesystem "$ROOT_PATH"
++    root_source=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR") || bl_storage_die "root mount disappeared"
++    [ "${root_source%%\[*}" -ef "$ROOT_PATH" ] || bl_storage_die 'unexpected volume mounted as BlackLogic root'
+     root_used=$(df --output=pcent "$MOUNT_DIR" 2>/dev/null | tail -n1 | tr -dc '0-9')
+     root_used=${root_used:-0}
+     if [ "$root_used" -ge 80 ]; then
+diff --git a/blacklogic-storage.py b/blacklogic-storage.py
+new file mode 100644
+index 0000000..bf0e09d
+--- /dev/null
++++ b/blacklogic-storage.py
+@@ -0,0 +1,312 @@
++"""Read-only Linux storage guard used by BlackLogic before target writes."""
++import json
++import os
++from pathlib import Path
++import re
++import stat
++import subprocess
++import sys
++
++
++class Unsafe(RuntimeError):
++    pass
++
++
++def unescape(value):
++    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
++
++
++class Linux:
++    sys = Path('/sys/class/block')
++
++    def run(self, *args):
++        return subprocess.check_output(args, text=True, stderr=subprocess.PIPE,
++                                       timeout=20, env={**os.environ, 'LC_ALL': 'C'})
++
++    def devices(self):
++        return json.loads(self.run('lsblk', '--json', '--list', '-o', 'KNAME,TYPE,MAJ:MIN,RO'))['blockdevices']
++
++    def mounts(self):
++        result = {}
++        for line in Path('/proc/self/mountinfo').read_text().splitlines():
++            before, after = line.split(' - ', 1)
++            fields, fs = before.split(), after.split()
++            target = unescape(fields[4])
++            # Stacked mounts are ambiguous; never guess by mountinfo order.
++            if target in result:
++                result[target] = None
++            else:
++                result[target] = (fields[2], fs[0], unescape(fs[1]), fs[2])
++        return result
++
++    def cmdline(self):
++        return Path('/proc/cmdline').read_text()
++
++    def device_id(self, path):
++        info = os.stat(path)
++        if not stat.S_ISBLK(info.st_mode):
++            raise Unsafe(f'{path}: not a block device')
++        return f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}'
++
++    def links(self, name, directory):
++        return tuple(p.name for p in (self.sys / name / directory).iterdir())
++
++    def partition_parent(self, name):
++        node = self.sys / name
++        if not (node / 'partition').is_file():
++            raise Unsafe(f'{name}: missing partition ancestry')
++        return node.resolve(strict=True).parent.name
++
++    def loop_file(self, name):
++        return (self.sys / name / 'loop/backing_file').read_text().rstrip('\n')
++
++    def diskseq(self, name):
++        return (self.sys / name / 'diskseq').read_text().strip()
++
++    def hardware_disk(self, name):
++        location = (self.sys / name).resolve(strict=True)
++        return not str(location).startswith('/sys/devices/virtual/')
++
++    def is_block(self, path):
++        return stat.S_ISBLK(os.stat(path).st_mode)
++
++    def canonical(self, path):
++        return os.path.realpath(path)
++
++    def exists(self, path):
++        return os.path.exists(path)
++
++    def btrfs_members(self, source):
++        # For a known mounted filesystem the mountpoint identifies the exact FS.
++        data = self.run('btrfs', 'filesystem', 'show', '--raw', source)
++        counts = re.findall(r'\bTotal devices (\d+)\b', data)
++        members = re.findall(r'^\s*devid\s+\d+.*?\s+path (.+)$', data, re.M)
++        if len(counts) != 1 or len(members) != int(counts[0]) or not members:
++            raise Unsafe(f'{source}: incomplete Btrfs membership')
++        return [self.device_id(p) for p in members]
++
++    def filesystem(self, dev):
++        result = subprocess.run(['blkid', '-p', '-s', 'TYPE', '-o', 'value', '--', dev],
++                                capture_output=True, text=True, timeout=20)
++        if result.returncode == 0:
++            return result.stdout.strip()
++        if result.returncode == 2:
++            return ''
++        raise Unsafe(f'{dev}: ambiguous or unreadable filesystem signature')
++
++    def swaps(self):
++        return [unescape(line.split()[0]) for line in Path('/proc/swaps').read_text().splitlines()[1:]]
++
++
++class Inventory:
++    def __init__(self, system):
++        self.sys = system
++        rows = system.devices()
++        self.devices = {row['kname']: row for row in rows}
++        self.by_id = {row['maj:min']: row['kname'] for row in rows}
++        if not rows or len(self.by_id) != len(rows) or len(self.devices) != len(rows):
++            raise Unsafe('missing or ambiguous block inventory')
++        self.mounts = system.mounts()
++        if '/' not in self.mounts:
++            raise Unsafe('running root mount was not found')
++        self.protected = self.mount_disks('/')
++        arch_media = {'/run/archiso/bootmnt', '/run/archiso/img_dev'} & self.mounts.keys()
++        archiso = any(p.startswith('/run/archiso/') for p in self.mounts) or re.search(
++            r'(?:^|\s)(?:archiso\w*|copytoram)(?:=|\s|$)', system.cmdline())
++        media_disks = set()
++        for path in arch_media:
++            media_disks |= self.mount_disks(path)
++        if archiso and not media_disks:
++            raise Unsafe('Arch live boot medium is not mounted or has no provable local backing disk')
++        self.protected |= media_disks
++        for path in ('/boot', '/efi', '/boot/efi', '/usr', '/etc', '/var'):
++            if path in self.mounts:
++                self.protected |= self.mount_disks(path)
++        if not self.protected:
++            raise Unsafe('no physical backing disk could be proven for the running OS')
++
++    def disk_parents(self, name, trail=frozenset()):
++        key = ('block', name)
++        if key in trail or name not in self.devices:
++            raise Unsafe(f'{name}: unresolved or cyclic block ancestry')
++        trail = trail | {key}
++        kind = self.devices[name]['type']
++        slaves = self.sys.links(name, 'slaves')
++        if slaves:
++            return self.parents(slaves, trail)
++        if kind == 'part':
++            return self.disk_parents(self.sys.partition_parent(name), trail)
++        if kind in ('disk', 'rom') and self.sys.hardware_disk(name):
++            return {name}
++        if kind == 'loop':
++            path = self.sys.loop_file(name)
++            if not os.path.isabs(path) or path.endswith(' (deleted)') or not self.sys.exists(path):
++                raise Unsafe(f'{name}: loop backing file cannot be resolved')
++            return self.path_disks(path, trail)
++        raise Unsafe(f'{name}: unsupported or incomplete block ancestry ({kind})')
++
++    def parents(self, names, trail=frozenset()):
++        return set().union(*(self.disk_parents(name, trail) for name in names))
++
++    def names_for_ids(self, ids):
++        try:
++            return [self.by_id[i] for i in ids]
++        except KeyError as exc:
++            raise Unsafe(f'block identity {exc} disappeared or is not visible') from exc
++
++    def path_disks(self, path, trail=frozenset()):
++        path = self.sys.canonical(path)
++        mounts = [m for m in self.mounts if m == '/' or path == m or path.startswith(m + '/')]
++        return self.mount_disks(max(mounts, key=len), trail)
++
++    def mount_disks(self, mount, trail=frozenset()):
++        key = ('mount', mount)
++        if key in trail or self.mounts[mount] is None:
++            raise Unsafe(f'{mount}: stacked or cyclic mount ancestry')
++        trail = trail | {key}
++        kind_id, fs, source, options = self.mounts[mount]
++        if fs == 'overlay':
++            layers = []
++            lower = False
++            for opt in options.split(','):
++                key, _, value = opt.partition('=')
++                if key == 'lowerdir':
++                    lower = bool(value)
++                    layers.extend(unescape(item) for item in value.split(':'))
++                elif key in ('upperdir', 'workdir'):
++                    layers.append(unescape(value))
++                elif key.startswith(('lowerdir', 'upperdir', 'workdir')):
++                    raise Unsafe(f'{mount}: unknown overlay option {key}')
++            if not lower or not all(os.path.isabs(layer) and self.sys.exists(layer) for layer in layers):
++                raise Unsafe(f'{mount}: unresolved overlay paths')
++            return set().union(*(self.path_disks(layer, trail) for layer in layers))
++        if fs in ('tmpfs', 'ramfs', 'rootfs'):
++            return set()
++        if fs == 'btrfs':
++            return self.parents(self.names_for_ids(self.sys.btrfs_members(mount)), trail)
++        if kind_id in self.by_id:
++            return self.disk_parents(self.by_id[kind_id], trail)
++        if source.startswith('/dev/'):
++            return self.parents(self.names_for_ids([self.sys.device_id(source)]), trail)
++        raise Unsafe(f'{mount}: unsupported backing filesystem {fs}')
++
++    def identity(self, name):
++        seq = self.sys.diskseq(name)
++        if not seq.isdecimal() or int(seq) < 1:
++            raise Unsafe(f'{name}: missing disk sequence identity')
++        return f"{self.devices[name]['maj:min']}:{seq}"
++
++    def bounds(self, disks, snapshot):
++        if not disks:
++            raise Unsafe('target has no provable physical backing disk')
++        for disk in sorted(disks):
++            node = self.devices[disk]
++            if disk in self.protected or node['type'] != 'disk' or node['ro'] not in (False, '0', 0):
++                raise Unsafe(f'{disk}: protected boot media or read-only/non-disk backing device')
++            if snapshot is not None and snapshot.get(disk) != self.identity(disk):
++                raise Unsafe(f'{disk}: absent from initial inventory or device identity changed')
++
++    def snapshot(self):
++        result = {}
++        for name, node in self.devices.items():
++            if node['type'] == 'disk' and name not in self.protected and node['ro'] in (False, '0', 0) and self.sys.hardware_disk(name):
++                result[name] = self.identity(name)
++        return result
++
++    def require(self, paths, snapshot, mode):
++        for path in paths:
++            name, = self.names_for_ids([self.sys.device_id(path)])
++            node = self.devices[name]
++            if node['ro'] not in (False, '0', 0):
++                raise Unsafe(f'{path}: read-only device')
++            disks = self.disk_parents(name)
++            self.bounds(disks, snapshot)
++            if mode == 'filesystem' and self.sys.filesystem(path) == 'btrfs':
++                self.bounds(self.parents(self.names_for_ids(self.sys.btrfs_members(path))), snapshot)
++            if mode == 'idle':
++                if node['type'] != 'disk':
++                    raise Unsafe(f'{path}: whole disk required')
++                self.require_idle(name, reject_lvm=True)
++            if mode == 'partition':
++                if node['type'] != 'part':
++                    raise Unsafe(f'{path}: physical partition required')
++                self.require_idle(name)
++
++    def require_idle(self, name, reject_lvm=False):
++        nodes = {name} | {p for p, row in self.devices.items()
++                          if row['type'] == 'part' and self.sys.partition_parent(p) == name}
++        device_ids = {self.devices[n]['maj:min'] for n in nodes}
++        for n in nodes:
++            if self.sys.links(n, 'holders'):
++                raise Unsafe(f'{n}: active block holder')
++            if reject_lvm and self.sys.filesystem('/dev/' + n) == 'LVM2_member':
++                raise Unsafe(f'{n}: existing LVM physical volume; not a raw-disk candidate')
++        for target, entry in self.mounts.items():
++            if entry is None:
++                raise Unsafe(f'{target}: ambiguous stacked mount while checking idle devices')
++            ident, fs, source, _ = entry
++            if (ident in device_ids or
++                    fs == 'btrfs' and device_ids.intersection(self.sys.btrfs_members(target)) or
++                    ident not in self.by_id and source.startswith('/dev/') and self.sys.device_id(source) in device_ids):
++                raise Unsafe(f'{name}: disk/partition is mounted at {target}')
++        for swap in self.sys.swaps():
++            if self.sys.is_block(swap):
++                busy = self.sys.device_id(swap) in device_ids
++            else:
++                busy = bool(self.disk_parents(name) & self.path_disks(swap))
++            if busy:
++                raise Unsafe(f'{name}: active swap')
++
++    def require_tree(self, path, snapshot):
++        if self.sys.canonical(path) != path:
++            raise Unsafe(f'{path}: target mount path is not canonical')
++        allowed_pseudo = {'dev': {'devtmpfs', 'tmpfs'}, 'proc': {'proc'},
++                          'sys': {'sysfs'}, 'run': {'tmpfs'}}
++        allowed_storage = {'', 'boot', 'boot/efi'}
++        host_write_paths = {'etc', 'etc/fstab', 'etc/pacman.d', 'etc/pacman.d/mirrorlist',
++                            'etc/pacman.conf.clean', 'root', 'root/black_aftermath.sh'}
++        for relative in (allowed_storage - {''}) | allowed_pseudo.keys() | host_write_paths:
++            child = f'{path}/{relative}'
++            if self.sys.canonical(child) != child:
++                raise Unsafe(f'{child}: target subdirectory resolves elsewhere')
++        for target in self.mounts:
++            if target != path and not target.startswith(path + '/'):
++                continue
++            relative = target[len(path):].lstrip('/')
++            entry = self.mounts[target]
++            if entry is None:
++                raise Unsafe(f'{target}: ambiguous stacked mount')
++            if entry[1] in allowed_pseudo.get(relative, set()):
++                continue
++            if relative not in allowed_storage:
++                raise Unsafe(f'{target}: unexpected mount within target tree')
++            self.bounds(self.mount_disks(target), snapshot)
++
++
++def main(argv):
++    command, *paths = argv
++    inventory = Inventory(Linux())
++    state = os.environ.get('BL_STORAGE_SNAPSHOT')
++    snapshot = None if state is None else json.loads(state)
++    if command == 'snapshot':
++        print(json.dumps(inventory.snapshot(), sort_keys=True))
++    elif command == 'candidates':
++        for name in inventory.snapshot():
++            try:
++                inventory.require(['/dev/' + name], snapshot, 'idle')
++            except Unsafe:
++                continue
++            print(name)
++    elif command == 'tree' and len(paths) == 1:
++        inventory.require_tree(paths[0], snapshot)
++    elif command in ('device', 'filesystem', 'idle', 'partition') and paths:
++        inventory.require(paths, snapshot, command)
++    else:
++        raise Unsafe('invalid guard invocation')
++
++
++if __name__ == '__main__':
++    try:
++        main(sys.argv[1:])
++    except (Unsafe, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
++        sys.exit(f'Storage guard: {exc}')
+diff --git a/blacklogic-storage.sh b/blacklogic-storage.sh
+new file mode 100644
+index 0000000..0e22d02
+--- /dev/null
++++ b/blacklogic-storage.sh
+@@ -0,0 +1,84 @@
++# Shared storage guard for the orchestrator and standalone storage stages.
++bl_storage() {
++    python3 "$SCRIPT_DIR/blacklogic-storage.py" "$@"
++}
++
++bl_storage_die() {
++    printf 'FATAL: storage safety check failed; stopping before target writes (%s).\n' "$*" >&2
++    exit 20
++}
++
++bl_storage_init() {
++    local current
++    current=$(bl_storage snapshot) || bl_storage_die 'current boot or disk inventory unresolved'
++    if [ -z "${BL_STORAGE_SNAPSHOT+x}" ]; then
++        BL_STORAGE_SNAPSHOT=$current
++        export BL_STORAGE_SNAPSHOT
++    fi
++}
++
++bl_require() {
++    bl_storage "$@" || bl_storage_die "$*"
++}
++
++bl_require_vg() {
++    local vg="$1" pv group volumes
++    local -a targets=()
++    # Query every PV, including missing PVs. An empty/error report is not evidence of safety.
++    volumes=$(pvs --noheadings -o pv_name,vg_name --separator '|' --select "vg_name=$vg") || bl_storage_die "cannot query $vg"
++    while IFS='|' read -r pv group; do
++        pv=${pv//[[:space:]]/}
++        group=${group//[[:space:]]/}
++        [ -n "$pv$group" ] || continue
++        [ "$group" = "$vg" ] && [[ "$pv" = /dev/* ]] || bl_storage_die "unknown PV in $vg"
++        targets+=("$pv")
++    done <<< "$volumes"
++    [ "${#targets[@]}" -gt 0 ] || bl_storage_die "no known PVs in $vg"
++    bl_require device "${targets[@]}"
++}
++
++bl_safe_label() {
++    local label path output
++    local -A matches=()
++    for label; do
++        output=$(blkid -t "LABEL=$label" -o device) || { [ "$?" -eq 2 ] || return 1; }
++        while IFS= read -r path; do
++            if [ -n "$path" ] && bl_storage filesystem "$path" 2>/dev/null; then
++                matches["$path"]=1
++            fi
++        done <<< "$output"
++    done
++    [ "${#matches[@]}" -eq 1 ] || return 1
++    printf '%s\n' "${!matches[@]}"
++}
++
++bl_prepare_run() {
++    # No trust in stale /tmp state or logs; only the orchestrator shares this private directory.
++    BLACKLOGIC_RUN_DIR=$(mktemp -d /run/blacklogic.XXXXXXXX) || bl_storage_die 'cannot create runtime directory'
++    export BLACKLOGIC_RUN_DIR
++}
++
++bl_state_path() {
++    local dir="${BLACKLOGIC_RUN_DIR:-}"
++    [ -n "$dir" ] || return 0
++    [[ "$dir" == /run/blacklogic.* && "$dir" != /run/blacklogic.*/* ]] &&
++        [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c '%u:%a' -- "$dir")" = '0:700' ] ||
++        bl_storage_die 'invalid current-run directory'
++    printf '%s/state\n' "$dir"
++}
++
++bl_state_get() {
++    local name="$1" path line
++    path=$(bl_state_path) || return 1
++    [ -n "$path" ] && [ -f "$path" ] && [ ! -L "$path" ] || return 0
++    while IFS= read -r line; do
++        case "$line" in "$name="*) printf '%s\n' "${line#*=}"; return 0 ;; esac
++    done < "$path"
++}
++
++bl_cleanup_run() {
++    # A failed unmount may leave a real filesystem under root. Never recurse here.
++    rm -f -- "$BLACKLOGIC_RUN_DIR/state" "$BLACKLOGIC_RUN_DIR/state.firmware" \
++        "$BLACKLOGIC_RUN_DIR/progress" "$BLACKLOGIC_RUN_DIR/selected"
++    rmdir -- "$BLACKLOGIC_RUN_DIR/root" "$BLACKLOGIC_RUN_DIR" 2>/dev/null || true
++}
+diff --git a/blacklogic.sh b/blacklogic.sh
+index af44cba..481cf0c 100755
+--- a/blacklogic.sh
++++ b/blacklogic.sh
+@@ -7,6 +7,12 @@ done
+ [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
+ [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+ require_root
++source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
++unset BL_STORAGE_SNAPSHOT BLACKLOGIC_RUN_DIR
++bl_storage_init
++bl_prepare_run
++trap bl_cleanup_run EXIT
++command -v timeout >/dev/null || { echo "FATAL: GNU timeout is required for bounded recovery." >&2; exit 1; }
+ ensure_tools bash fuser pkill systemctl modprobe swapon mkswap parted wipefs pvcreate vgcreate vgextend lvcreate lvextend mkfs.fat mkfs.btrfs partprobe blkid lsblk jq blockdev udevadm lvs vgs pvs mount umount findmnt wget tar zstd 2>/dev/null || true
+ LOG_FILE="/var/log/blacklogic.log"
+ mkdir -p "$(dirname "$LOG_FILE")"; touch "$LOG_FILE"
+@@ -20,24 +26,56 @@ log ">>> Keep-Awake Lock"
+ log ">>> Stage 1: Environment"
+ "$SCRIPT_DIR/blacklogic-01-env.sh" 2>&1 | tee -a "$LOG_FILE" || { log "FATAL: Env."; exit 1; }
+ log ">>> Stage 2: Format"
+-if ! "$SCRIPT_DIR/blacklogic-02-format.sh" 2>&1 | tee -a "$LOG_FILE"; then
+-    log "Format failed. Fixer."
+-    "$SCRIPT_DIR/blacklogic-fix-drives.sh" 2>&1 | tee -a "$LOG_FILE"
+-    "$SCRIPT_DIR/blacklogic-02-format.sh" 2>&1 | tee -a "$LOG_FILE" || { log "FATAL: Format."; exit 1; }
++"$SCRIPT_DIR/blacklogic-02-format.sh" 2>&1 | tee -a "$LOG_FILE"
++format_status=("${PIPESTATUS[@]}")
++if [ "${format_status[0]}" -eq 20 ]; then
++    log "FATAL: Format stopped by the storage guard."
++    exit 20
++elif [ "${format_status[0]}" -eq 2 ]; then
++    log "Installation canceled: no drives selected."
++    exit 2
++elif [ "${format_status[0]}" -ne 0 ] || [ "${format_status[1]}" -ne 0 ]; then
++    log "FATAL: Format failed. No automatic disk cleanup or retry was attempted. See /var/log/blacklogic-format.log."
++    exit 1
+ fi
+ log ">>> Stage 2.5: Pool Agent"
+-"$SCRIPT_DIR/blacklogic-pool-agent.sh" 2>&1 | tee -a "$LOG_FILE" || true
++"$SCRIPT_DIR/blacklogic-pool-agent.sh" 2>&1 | tee -a "$LOG_FILE"
++pool_status=("${PIPESTATUS[@]}")
++[ "${pool_status[0]}" -ne 20 ] || exit 20
+ log ">>> Stage 3: Install"
+-if ! "$SCRIPT_DIR/blacklogic-03-install.sh" 2>&1 | tee -a "$LOG_FILE"; then
+-    log "Install failed. Mount fixer."
+-    "$SCRIPT_DIR/blacklogic-fix-mount.sh" 2>&1 | tee -a "$LOG_FILE"
+-    if ! "$SCRIPT_DIR/blacklogic-03-install.sh" 2>&1 | tee -a "$LOG_FILE"; then
+-        log "Install failed again. Network fixer."
+-        "$SCRIPT_DIR/blacklogic-fix-network.sh" 2>&1 | tee -a "$LOG_FILE"
+-        "$SCRIPT_DIR/blacklogic-03-install.sh" 2>&1 | tee -a "$LOG_FILE" || { log "FATAL: Install."; exit 1; }
++run_install() {
++    "$SCRIPT_DIR/blacklogic-03-install.sh" 2>&1 | tee -a "$LOG_FILE"
++    local -a result=("${PIPESTATUS[@]}")
++    [ "${result[1]}" -eq 0 ] || { log "FATAL: Could not write the install log; stopping."; return 1; }
++    return "${result[0]}"
++}
++BOOTSTRAP_URL=https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst
++export BOOTSTRAP_URL
++run_install
++install_status=$?
++if [ "$install_status" -eq 21 ]; then
++    log "Bootstrap transport failed. Checking the live network against the bootstrap URL."
++    if timeout -k 5s 60s "$SCRIPT_DIR/blacklogic-fix-network.sh" --bootstrap "$BOOTSTRAP_URL" 2>&1 | tee -a "$LOG_FILE"; then
++        log "Bootstrap URL reachable. Retrying once, before any configuration prompts."
++        run_install
++        install_status=$?
+     fi
+ fi
++case "$install_status" in
++    0) ;;
++    2) log "Installation canceled or the console input timed out." ;;
++    20) log "FATAL: Storage or mount check failed. No automatic disk repair attempted." ;;
++    21) log "FATAL: Bootstrap transport failed. No further retries." ;;
++    22) log "FATAL: Package setup failed. See the pacman output above; no full installer retry." ;;
++    23) log "FATAL: Boot setup failed. See the EFI, initramfs, or GRUB diagnostic above." ;;
++    24) log "FATAL: System configuration failed. See the service or configuration diagnostic above." ;;
++    *) log "FATAL: Unclassified install failure (exit $install_status). No recovery attempted." ;;
++esac
++[ "$install_status" -eq 0 ] || exit "$install_status"
+ log ">>> Stage 4: Aftermath"
+-"$SCRIPT_DIR/blacklogic-04-aftermath.sh" 2>&1 | tee -a "$LOG_FILE" || { log "FATAL: Aftermath."; exit 1; }
++"$SCRIPT_DIR/blacklogic-04-aftermath.sh" 2>&1 | tee -a "$LOG_FILE"
++after_status=("${PIPESTATUS[@]}")
++[ "${after_status[0]}" -ne 20 ] || exit 20
++[ "${after_status[0]}" -eq 0 ] && [ "${after_status[1]}" -eq 0 ] || { log "FATAL: Aftermath."; exit 1; }
+ log "   SUCCESS: BlackLogic Pipeline Complete"
+-log "   Log: $LOG_FILE"
+\ No newline at end of file
++log "   Log: $LOG_FILE"
+diff --git a/tests/test_disk_preflight.py b/tests/test_disk_preflight.py
+new file mode 100644
+index 0000000..b3c207a
+--- /dev/null
++++ b/tests/test_disk_preflight.py
+@@ -0,0 +1,174 @@
++"""Run a temporary formatter copy with *all* block tools replaced by inert shell functions.
++
++No real block devices are read or written. The fake guard only reports fixture disks.
++"""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++
++MOCKS = r'''
++bl_storage_init() { :; }
++bl_state_path() { printf '%s/state\n' "$BLACKLOGIC_RUN_DIR"; }
++bl_storage_die() { echo "guard failure: $*" >&2; exit 20; }
++bl_storage() { [[ "$1" == candidates ]] && printf '%s\n' $MOCK_DISKS; }
++bl_require() { :; }
++bl_require_vg() { :; }
++ensure_tools() { :; }
++require_root() { :; }
++flock() { :; }
++sleep() { :; }
++udevadm() { :; }
++partprobe() { :; }
++smartctl() { printf 'PASSED\n'; }
++blockdev() {
++    if [[ "$1" == --getsize64 ]]; then
++        if [[ "${2##*/}" == "$MOCK_SMALL" ]]; then printf '%s\n' "$MOCK_SMALL_BYTES"; else printf '%s\n' "$MOCK_SIZE_BYTES"; fi
++    fi
++}
++lsblk() {
++    case " $* " in
++        *' TRAN '*) [[ "$*" == *nvme* ]] && echo nvme || echo sata ;;
++        *' ROTA '*) [[ "$*" == *nvme* ]] && echo 0 || echo 1 ;;
++        *' SERIAL '*) echo fixture ;;
++        *' SIZE '*) echo "$MOCK_SIZE_BYTES" ;;
++    esac
++}
++blkid() { [[ "$*" == *'/dev/black_pool/blacklogic'* ]] && echo btrfs && return 0; return 2; }
++vgs() { return 0; }
++lvs() { return 0; }
++pvs() { :; }
++vgchange() { :; }
++lvextend() { :; }
++lvchange() { :; }
++vgextend() { echo "vgextend $*" >> "$MOCK_LOG"; [[ " $* " != *" $MOCK_FAIL_PV "* ]]; }
++vgcreate() { echo "vgcreate $*" >> "$MOCK_LOG"; }
++pvcreate() { echo "pvcreate $*" >> "$MOCK_LOG"; }
++pvchange() { :; }
++pvresize() { :; }
++mkfs.btrfs() { echo "mkfs.btrfs $*" >> "$MOCK_LOG"; }
++mkfs.fat() { echo "mkfs.fat $*" >> "$MOCK_LOG"; }
++mkswap() { echo "mkswap $*" >> "$MOCK_LOG"; }
++wipefs() { echo "wipefs $*" >> "$MOCK_LOG"; }
++parted() { echo "parted $*" >> "$MOCK_LOG"; [[ " $* " != *" $MOCK_FAIL_DISK "* ]]; }
++mount() { echo "ERROR fake mount $*" >> "$MOCK_LOG"; return 99; }
++umount() { echo "ERROR fake umount $*" >> "$MOCK_LOG"; return 99; }
++btrfs() { echo "ERROR fake btrfs $*" >> "$MOCK_LOG"; return 99; }
++'''
++
++
++class DiskPreflightTests(unittest.TestCase):
++    def run_formatter(self, disks, input_text, small='', small_bytes=0,
++                      size=100*1024**3, fail_disk='NEVER', fail_pv='NEVER'):
++        with tempfile.TemporaryDirectory() as tmp:
++            path = Path(tmp)
++            source = (ROOT / 'blacklogic-02-format.sh').read_text()
++            source = source.replace('read -r -t 300 -a INPUT_SEL < /dev/tty',
++                                    'read -r -t 300 -a INPUT_SEL <&0')
++            # A tty is unavailable in the harness. Only change prompt input redirection.
++            source = source.replace('< /dev/tty', '<&0')
++            source = source.replace('LOG_FILE="/var/log/blacklogic-format.log"', f'LOG_FILE="{tmp}/format.log"')
++            source = source.replace('LOCK_FILE="/run/lock/blacklogic-format.lock"', f'LOCK_FILE="{tmp}/format.lock"')
++            source = source.replace('echo "=== Stage 2: Drive Formatting ==="',
++                                    'wait_for_partition() { return 0; }\n' +
++                                    'detect_firmware() { :; }\n' +
++                                    'echo "=== Stage 2: Drive Formatting ==="')
++            # Source only the mocks; no real utility can fall through for a disk operation.
++            (path/'blacklogic-ensure-tools.sh').write_text(MOCKS)
++            (path/'blacklogic-storage.sh').write_text(':\n')
++            (path/'stage.sh').write_text(source)
++            log = path/'operations'
++            env = dict(os.environ, BLACKLOGIC_RUN_DIR=tmp, MOCK_LOG=str(log),
++                       MOCK_DISKS=' '.join(disks), MOCK_SMALL=small,
++                       MOCK_SMALL_BYTES=str(small_bytes), MOCK_SIZE_BYTES=str(size),
++                       MOCK_FAIL_DISK=fail_disk, MOCK_FAIL_PV=fail_pv)
++            proc = subprocess.run(['bash', str(path/'stage.sh')], input=input_text, text=True,
++                                  capture_output=True, timeout=10, env=env)
++            state = path/'state'
++            self.last_state = state.read_text() if state.exists() else ''
++            return proc, log.read_text().splitlines() if log.exists() else []
++
++    def test_undersized_second_selected_disk_fails_before_all_writes(self):
++        result, calls = self.run_formatter(['nvme0n1', 'sdb'], 'all\nERASE\n',
++                                           small='sdb', small_bytes=10*1024**3)
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++        self.assertEqual(calls, [], result.stdout)
++        self.assertIn('sdb', result.stdout + result.stderr)
++
++    def test_hdd_only_receives_boot_and_efi(self):
++        result, calls = self.run_formatter(['sda'], '1\nERASE\n')
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        self.assertTrue(any('mkpart black_boot' in call for call in calls), calls)
++        self.assertTrue(any('mkpart black_EFI' in call for call in calls), calls)
++        self.assertTrue(any('mkpart black_pool' in call for call in calls), calls)
++        self.assertIn('EFI_PART=/dev/sda2\n', self.last_state)
++        self.assertIn('BOOT_PART=/dev/sda1\n', self.last_state)
++
++    def test_second_disk_failure_stops_and_does_not_report_success(self):
++        result, calls = self.run_formatter(['nvme0n1', 'sdb'], 'all\nERASE\n', fail_disk='/dev/sdb')
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++        self.assertNotIn('Format complete.', result.stdout)
++        self.assertIn('/dev/sdb', result.stdout + result.stderr)
++        self.assertIn('may be partially modified', result.stderr)
++        self.assertTrue(any('wipefs' in call and 'nvme0n1' in call for call in calls), calls)
++
++    def test_blank_invalid_or_cancel_never_selects_all(self):
++        for answer in ('\n', 'bogus\n', 'none\n'):
++            with self.subTest(answer=answer):
++                result, calls = self.run_formatter(['sda', 'sdb'], answer)
++                self.assertNotEqual(result.returncode, 0, result.stdout)
++                self.assertEqual(calls, [], result.stdout)
++
++    def test_size_boundaries_for_hdd_boot_and_nvme(self):
++        for name, minimum in [('sda', (5761 + 64*1024 + 1)*1024**2),
++                              ('nvme0n1', (13953 + 64*1024 + 1)*1024**2)]:
++            for delta in (-1, 0):
++                with self.subTest(disk=name, delta=delta):
++                    result, calls = self.run_formatter([name], '1\nERASE\n', size=minimum+delta)
++                    if delta:
++                        self.assertNotEqual(result.returncode, 0, result.stdout)
++                        self.assertEqual(calls, [])
++                    else:
++                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++                        self.assertTrue(any('wipefs' in call for call in calls))
++
++    def test_selection_cannot_touch_unselected_disk(self):
++        result, calls = self.run_formatter(['sda', 'sdb'], '2\nERASE\n')
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        self.assertTrue(any('/dev/sdb' in call for call in calls))
++        self.assertFalse(any('/dev/sda' in call for call in calls), calls)
++
++    def test_invalid_mixed_or_duplicate_choices_stop_before_writes(self):
++        for selection in ('all 1', '1 1', '0', '3', '-1', '0001', '99999999999999999999'):
++            with self.subTest(selection=selection):
++                result, calls = self.run_formatter(['sda', 'sdb'], selection + '\nERASE\n')
++                self.assertNotEqual(result.returncode, 0, result.stdout)
++                self.assertEqual(calls, [])
++
++    def test_hdd_only_uses_first_disk_as_boot_and_other_as_pool(self):
++        result, calls = self.run_formatter(['sda', 'sdb'], 'all\nERASE\n')
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        self.assertTrue(any('/dev/sda' in call and 'mkpart black_EFI' in call for call in calls))
++        self.assertFalse(any('/dev/sdb' in call and 'mkpart black_EFI' in call for call in calls))
++        self.assertTrue(any('/dev/sdb' in call and 'mkpart black_pool 1MiB' in call for call in calls))
++        self.assertTrue(any('mkpart black_surgery 1537MiB 5761MiB' in call for call in calls))
++
++    def test_failure_to_enroll_second_pv_is_fatal(self):
++        result, calls = self.run_formatter(['nvme0n1', 'sdb'], 'all\nERASE\n',
++                                           fail_pv='/dev/sdb1')
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++        self.assertNotIn('Format complete.', result.stdout)
++        self.assertIn('may be partially modified', result.stderr)
++        self.assertTrue(any('vgextend black_pool /dev/sdb1' in call for call in calls))
++
++    def test_erase_confirmation_is_required(self):
++        result, calls = self.run_formatter(['sda'], 'all\nno\n')
++        self.assertNotEqual(result.returncode, 0, result.stdout)
++        self.assertEqual(calls, [])
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tests/test_installer.py b/tests/test_installer.py
+new file mode 100644
+index 0000000..22ea06b
+--- /dev/null
++++ b/tests/test_installer.py
+@@ -0,0 +1,136 @@
++"""Non-destructive installer regressions. Only isolated shell blocks and stubs run."""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def block(filename, start, end):
++    contents = (ROOT / filename).read_text()
++    begin = contents.index(start) + len(start)
++    return contents[begin:contents.index(end, begin)]
++
++
++def bash(script, *args):
++    return subprocess.run(['bash', '-c', 'PATH=/nonexistent;\n' + script, '--', *args], text=True,
++                          capture_output=True, timeout=10)
++
++
++class InstallerTests(unittest.TestCase):
++    def test_format_failure_does_not_call_blanket_drive_fixer(self):
++        with tempfile.TemporaryDirectory() as temp:
++            path = Path(temp)
++            source = (ROOT / 'blacklogic.sh').read_text()
++            (path / 'blacklogic.sh').write_text(source.replace(
++                '/var/log/blacklogic.log', f'{temp}/run.log'))
++            (path / 'blacklogic-ensure-tools.sh').write_text(
++                'require_root() { :; }; ensure_tools() { :; }\n')
++            (path / 'blacklogic-storage.sh').write_text(
++                'bl_storage_init() { :; }; bl_prepare_run() { :; }; bl_cleanup_run() { :; }\n')
++            for name, code in [('keep-awake', 0), ('01-env', 0), ('02-format', 1),
++                               ('fix-drives', 0), ('03-install', 0), ('pool-agent', 0)]:
++                script = path / f'blacklogic-{name}.sh'
++                script.write_text(f'#!/bin/bash\necho called:{name}\nexit {code}\n')
++                script.chmod(0o755)
++            for status in (1, 2, 20):
++                with self.subTest(format_status=status):
++                    (path / 'blacklogic-02-format.sh').write_text(
++                        f'#!/bin/bash\necho called:02-format\nexit {status}\n')
++                    result = subprocess.run(['bash', str(path / 'blacklogic.sh')],
++                                            cwd='/', text=True, capture_output=True,
++                                            timeout=10, env={**os.environ, 'LC_ALL': 'C'})
++                    self.assertEqual(result.returncode, status, result.stdout)
++                    self.assertEqual(result.stdout.count('called:02-format'), 1)
++                    for name in ('fix-drives', '03-install', 'pool-agent'):
++                        self.assertNotIn(f'called:{name}', result.stdout)
++
++    def test_failed_root_mount_never_formats_the_lv(self):
++        script = block('blacklogic-03-install.sh',  '\nmkdir -p "$MOUNT_DIR"\n',
++                        '\nroot_source=')
++        result = bash('MOUNT_DIR=/mock; ROOT_PATH=/dev/mock; '
++                      'mountpoint() { return 1; }; mount() { return 1; }; '
++                      'mkfs.btrfs() { echo attempted-format; }; '
++                      'fail() { echo "$*"; exit 1; }; stage_fail() { echo "$*"; exit "$1"; };\n' + script)
++        self.assertEqual(result.returncode, 20)
++        self.assertNotIn('attempted-format', result.stdout)
++
++    def test_hdd_pool_uses_gib_not_mib(self):
++        size = block('blacklogic-02-format.sh', 'STARTING_POOL_GIB=', '\n')
++        partition = block('blacklogic-02-format.sh', '    if [ "$CLASS" -eq 10 ]; then\n',
++                          '        LVM_PART=')
++        result = bash('STARTING_POOL_GIB=' + size + '\nDEV=/dev/mock\n'
++                      'parted() { printf "%s\\n" "${@: -1}" >&3; }; exec 3>&1\n' + partition)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), '65537MiB')
++
++    def test_efi_and_boot_paths_are_saved_on_first_eligible_disk(self):
++        block_text = block('blacklogic-02-format.sh',
++                           '# Save boot and EFI partition paths for install stage (first drive with these partitions)\n',
++                           '\n    record_drive_done')
++        with tempfile.TemporaryDirectory() as temp:
++            state = Path(temp) / 'state'
++            result = bash('STATE_FILE=$1; EFI_PART_SAVED=0; PS=p; CLASS=100;\n'
++                          'for DEV in /dev/nvme0n1 /dev/nvme1n1; do\n' + block_text + '\ndone',
++                          str(state))
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertTrue(state.exists(), 'partition paths were not written')
++            self.assertEqual(state.read_text(), 'EFI_PART=/dev/nvme0n1p2\nBOOT_PART=/dev/nvme0n1p1\n')
++
++    def test_mount_fixer_targets_the_installer_root_lv(self):
++        script = block('blacklogic-fix-mount.sh', '# Activate the thin pool\n', '\nmkdir -p "$MOUNT_DIR"')
++        result = bash('VG_NAME=black_pool; POOL_NAME=black_pool; NEW_SIZE=64G; ROOT_LV=blacklogic;\n'
++                      'lvchange() { :; }; udevadm() { :; }; sleep() { :; }; '
++                      'lvcreate() { printf "%s\\n" "$@"; }; mkfs.btrfs() { printf "%s\\n" "$@"; };\n'
++                      + script)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertIn('\nblacklogic\n', result.stdout)
++        self.assertIn('/dev/black_pool/blacklogic\n', result.stdout)
++
++    def test_mongodb_is_optional_when_unavailable(self):
++        server_packages = block('blacklogic-03-install.sh', '# Server tools\n',
++                                '# Container/VM tools')
++        for available in (0, 1):
++            with self.subTest(available=available):
++                result = bash('BASE_PKGS=base; MOUNT_DIR=/mock; warn() { echo "$*" >&2; };\n'
++                              'arch-chroot() { [ "$1" = /mock ] && [ "$2 $3 $4" = "pacman -Si mongodb" ] && [ "$status" = 0 ]; };\n'
++                              'status=$1;\n'
++                              + server_packages + 'printf "%s\\n" "$BASE_PKGS"', str(available))
++                self.assertEqual(result.returncode, 0, result.stderr)
++                self.assertEqual('mongodb' in result.stdout.split(), available == 0)
++                self.assertEqual('skipping' in result.stderr, available == 1)
++
++    def test_desktop_group_requires_every_member(self):
++        verification = block('blacklogic-03-install.sh', 'log "Verifying critical packages..."\n',
++                             'log "Critical package verification passed."')
++        mocks = r"""
++DM_PACKAGE=; DE_PACKAGE=xfce4; MOUNT_DIR=/mock; missing_member=$1
++arch-chroot() {
++    shift
++    case "$1 $2" in
++        'pacman -Qq')
++            shift 3
++            for package; do
++                [ "$package" != xfce4 ] || return 1
++                [ "$package" != xfce4-panel ] || [ "$missing_member" = no ] || return 1
++            done
++            ;;
++        'pacman -Sgq') printf '%s\n' xfce4-panel xfce4-session ;;
++        '/bin/bash -c') return 1 ;;
++        *) return 1 ;;
++    esac
++}
++install_package_targets() { return 0; }
++"""
++        result = bash(mocks + verification, 'no')
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        result = bash(mocks + verification, 'yes')
++        self.assertEqual(result.returncode, 22)
++        self.assertIn('Missing packages: xfce4', result.stdout)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tests/test_orchestration.py b/tests/test_orchestration.py
+new file mode 100644
+index 0000000..b942464
+--- /dev/null
++++ b/tests/test_orchestration.py
+@@ -0,0 +1,71 @@
++"""Exercise blacklogic.sh with inert stages; never run the real installer."""
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++class OrchestrationTests(unittest.TestCase):
++    def run_pipeline(self, first=0, second=0, recovery=0):
++        with tempfile.TemporaryDirectory() as tmp:
++            path = Path(tmp)
++            source = (ROOT / 'blacklogic.sh').read_text()
++            entry = path / 'blacklogic.sh'
++            entry.write_text(source.replace('/var/log/blacklogic.log', str(path / 'run.log')))
++            (path / 'blacklogic-ensure-tools.sh').write_text(
++                'require_root() { :; }; ensure_tools() { :; }\n')
++            (path / 'blacklogic-storage.sh').write_text(
++                'bl_storage_init() { :; }; bl_prepare_run() { :; }; bl_cleanup_run() { :; }\n')
++
++            def stage(name, body=':', rc=0):
++                script = path / f'blacklogic-{name}.sh'
++                script.write_text(f'#!/bin/bash\necho called:{name}\n{body}\nexit {rc}\n')
++                script.chmod(0o755)
++
++            for name in ('keep-awake', '01-env', '02-format', 'pool-agent', 'fix-mount', '04-aftermath'):
++                stage(name)
++            stage('fix-network', rc=recovery)
++            stage('03-install', f'if [[ ! -e "{tmp}/attempted" ]]; then\n'
++                  f'  touch "{tmp}/attempted"\n  exit {first}\nfi', second)
++            result = subprocess.run(['bash', str(entry)], cwd='/', text=True,
++                                    capture_output=True, timeout=5)
++            calls = [line.removeprefix('called:') for line in result.stdout.splitlines()
++                     if line.startswith('called:')]
++            return result, calls[calls.index('03-install'):]
++
++    def test_normal_success_runs_aftermath(self):
++        result, calls = self.run_pipeline()
++        self.assertEqual(result.returncode, 0, result.stdout)
++        self.assertEqual(calls, ['03-install', '04-aftermath'])
++
++    def test_terminal_failures_do_not_invoke_unrelated_recovery(self):
++        for status, diagnostic in [(20, 'storage'), (22, 'package'), (23, 'boot'),
++                                   (24, 'configuration'), (2, 'canceled'), (1, 'unclassified')]:
++            with self.subTest(status=status):
++                result, calls = self.run_pipeline(first=status)
++                self.assertEqual(calls, ['03-install'])
++                self.assertEqual(result.returncode, status)
++                self.assertIn(diagnostic, result.stdout.lower())
++
++    def test_confirmed_network_recovery_allows_one_retry(self):
++        result, calls = self.run_pipeline(first=21)
++        self.assertEqual(calls, ['03-install', 'fix-network', '03-install', '04-aftermath'])
++        self.assertEqual(result.returncode, 0, result.stdout)
++
++    def test_unconfirmed_network_recovery_prevents_retry(self):
++        result, calls = self.run_pipeline(first=21, recovery=1)
++        self.assertEqual(calls, ['03-install', 'fix-network'])
++        self.assertEqual(result.returncode, 21)
++
++    def test_network_retry_does_not_loop_or_hide_next_error(self):
++        for status in (21, 23):
++            with self.subTest(status=status):
++                result, calls = self.run_pipeline(first=21, second=status)
++                self.assertEqual(calls, ['03-install', 'fix-network', '03-install'])
++                self.assertEqual(result.returncode, status)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tests/test_recovery.py b/tests/test_recovery.py
+new file mode 100644
+index 0000000..7f446be
+--- /dev/null
++++ b/tests/test_recovery.py
+@@ -0,0 +1,158 @@
++"""Run the actual recovery functions with inert package, boot, and service commands."""
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++HELPER = ROOT / 'blacklogic-install-recovery.sh'
++
++
++class RecoveryTests(unittest.TestCase):
++    def run_recovery(self, checks, *args):
++        with tempfile.TemporaryDirectory() as tmp:
++            script = 'source "$1" || exit 99; MOUNT_DIR=$2; SCRIPT_DIR=$2; shift 2;\n' + checks
++            result = subprocess.run(['bash', '-u', '-c', script, '--', str(HELPER), tmp, *args],
++                                    text=True, capture_output=True, timeout=5)
++            calls = Path(tmp) / 'calls'
++            return result, calls.read_text().splitlines() if calls.exists() else []
++
++    def test_package_transport_requires_confirmed_connectivity(self):
++        script = r'''
++package_pacman() {
++    printf 'pacman %s\n' "$*" >> "$MOUNT_DIR/calls"
++    if [[ "$*" == *--downloadonly* && ! -e "$MOUNT_DIR/attempted" ]]; then
++        touch "$MOUNT_DIR/attempted"; echo 'Could not resolve host: mirror'; return 1
++    fi
++}
++timeout() { echo probe >> "$MOUNT_DIR/calls"; return "$probe_status"; }
++probe_status=$1
++install_package_targets networkmanager
++'''
++        download = 'pacman -S --noconfirm --needed --downloadonly -- networkmanager'
++        install = 'pacman -S --noconfirm --needed -- networkmanager'
++        for status, expected in [('0', [download, 'probe', download, install]),
++                                 ('1', [download, 'probe'])]:
++            with self.subTest(probe=status):
++                result, calls = self.run_recovery(script, status)
++                self.assertEqual(result.returncode, int(status), result.stdout + result.stderr)
++                self.assertEqual(calls, expected)
++
++    def test_http_404_gets_one_sync_and_upgrade_not_a_partial_upgrade(self):
++        result, calls = self.run_recovery(r'''
++package_pacman() {
++    echo "$*" >> "$MOUNT_DIR/calls"
++    if [[ "$*" == *--downloadonly* ]]; then
++        echo 'failed retrieving file grub.pkg.tar.zst: The requested URL returned error: 404'; return 1
++    fi
++}
++install_package_targets grub || exit 98
++install_package_targets networkmanager
++''')
++        self.assertEqual(result.returncode, 1)
++        self.assertEqual(calls, ['-S --noconfirm --needed --downloadonly -- grub',
++                                 '-Syu --noconfirm --needed -- grub',
++                                 '-S --noconfirm --needed --downloadonly -- networkmanager'])
++
++    def test_hard_package_errors_are_not_retried(self):
++        for detail in ('error: invalid or corrupted package (PGP signature)', 'unable to lock database',
++                       'target not found: example', 'No space left on device',
++                       'could not satisfy dependencies', 'Permission denied'):
++            with self.subTest(detail=detail):
++                result, calls = self.run_recovery(r'''
++package_pacman() { echo "$*" >> "$MOUNT_DIR/calls"; echo "$detail" >&2; return 1; }
++detail=$1
++install_package_targets gdm
++''', detail)
++                self.assertEqual(result.returncode, 1)
++                self.assertEqual(len(calls), 1)
++                self.assertIn(detail, result.stderr)
++
++    def test_timeout_with_lingering_database_lock_stops(self):
++        result, calls = self.run_recovery(r'''package_pacman() {
++    echo "$*" >> "$MOUNT_DIR/calls"
++    mkdir -p "$MOUNT_DIR/var/lib/pacman"
++    touch "$MOUNT_DIR/var/lib/pacman/db.lck"
++    return 124
++}
++timeout() { echo unexpected-recovery >> "$MOUNT_DIR/calls"; }
++install_package_targets grub
++status=$?
++[[ -f "$MOUNT_DIR/var/lib/pacman/db.lck" ]] || exit 98
++exit "$status"
++''')
++        self.assertEqual(result.returncode, 124)
++        self.assertEqual(len(calls), 1)
++        self.assertIn('lock remains', result.stderr)
++
++    def test_install_phase_failure_does_not_replay_transaction(self):
++        result, calls = self.run_recovery(r'''
++package_pacman() {
++    echo "$*" >> "$MOUNT_DIR/calls"
++    if [[ "$*" == *--downloadonly* ]]; then return 0; fi
++    echo 'failed to connect'; return 124
++}
++install_package_targets grub
++''')
++        self.assertEqual(result.returncode, 124)
++        self.assertEqual(len(calls), 2)
++
++    def test_boot_artifact_is_repaired_and_rechecked(self):
++        for repaired in ('yes', 'no'):
++            with self.subTest(repaired=repaired):
++                result, calls = self.run_recovery(r'''
++install_package_targets() {
++    echo "$*" >> "$MOUNT_DIR/calls"
++    if [[ "$repaired" == yes ]]; then mkdir -p "$MOUNT_DIR/boot"; echo kernel > "$MOUNT_DIR/boot/vmlinuz-linux"; fi
++}
++repaired=$1
++recover_boot_artifact /boot/vmlinuz-linux linux
++''', repaired)
++                self.assertEqual(result.returncode, 0 if repaired == 'yes' else 1)
++                self.assertEqual(calls, ['--repair linux'])
++
++    def test_service_unit_repair_then_enable_and_verify(self):
++        result, calls = self.run_recovery(r'''
++install_package_targets() {
++    echo "$*" >> "$MOUNT_DIR/calls"
++    mkdir -p "$MOUNT_DIR/usr/lib/systemd/system"
++    touch "$MOUNT_DIR/usr/lib/systemd/system/NetworkManager.service"
++}
++systemctl() { shift; echo "$*" >> "$MOUNT_DIR/calls"; }
++enable_target_service networkmanager NetworkManager.service
++''')
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(calls, ['--repair networkmanager', 'enable NetworkManager.service',
++                                 'is-enabled --quiet NetworkManager.service'])
++
++    def test_grub_fallback_copies_and_verifies_named_loader(self):
++        result, calls = self.run_recovery(r'''
++verify_efi_mount() { echo verify >> "$MOUNT_DIR/calls"; }
++target_timed() {
++    echo "$*" >> "$MOUNT_DIR/calls"
++    if [[ "$*" == *--removable* ]]; then return 0; fi
++    mkdir -p "$MOUNT_DIR/boot/efi/EFI/BlackArch"
++    printf 'mock loader' > "$MOUNT_DIR/boot/efi/EFI/BlackArch/grubx64.efi"
++}
++install_efi_loader && [[ $(cat "$MOUNT_DIR/boot/efi/EFI/BOOT/BOOTX64.EFI") == 'mock loader' ]]
++''')
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        self.assertEqual(len(calls), 3)
++        self.assertIn('--removable', calls[0])
++        self.assertEqual(calls[1], 'verify')
++        self.assertNotIn('--removable', calls[2])
++        self.assertTrue(all('--no-nvram' in calls[i] for i in (0, 2)))
++
++    def test_grub_unclassified_command_error_stops(self):
++        result, calls = self.run_recovery(r'''
++verify_efi_mount() { echo should-not-run >> "$MOUNT_DIR/calls"; }
++target_timed() { echo "$*" >> "$MOUNT_DIR/calls"; echo 'Permission denied' >&2; return 1; }
++install_efi_loader
++''')
++        self.assertEqual(result.returncode, 1)
++        self.assertEqual(len(calls), 1)
++        self.assertIn('Permission denied', result.stderr)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tests/test_storage.py b/tests/test_storage.py
+new file mode 100644
+index 0000000..37be403
+--- /dev/null
++++ b/tests/test_storage.py
+@@ -0,0 +1,222 @@
++"""Mock Linux topology and run storage entry points with an inert rejecting guard."""
++import importlib.util
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++SPEC = importlib.util.spec_from_file_location('storage_guard', ROOT / 'blacklogic-storage.py')
++storage = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(storage)
++
++
++class Topology:
++    def __init__(self):
++        self.nodes = {}
++        self.mount_table = {}
++        self.block_aliases = {}
++        self.filesystems = {}
++        self.slaves = {}
++        self.holders = {}
++        self.parents = {}
++        self.loops = {}
++        self.sequences = {}
++        self.btrfs = {}
++        self.swap_nodes = []
++        self.aliases = {}
++        self.virtual = set()
++        self.missing = set()
++        self.kernel_args = ''
++
++    def add(self, name, ident, kind='disk', read_only=False):
++        self.nodes[name] = {'kname': name, 'maj:min': ident, 'type': kind, 'ro': read_only}
++        self.block_aliases['/dev/' + name] = ident
++        self.sequences[name] = '1'
++
++    def mount(self, path, ident, fs, source=None, options=''):
++        self.mount_table[path] = (ident, fs, source or fs, options)
++
++    def devices(self): return list(self.nodes.values())
++    def mounts(self): return self.mount_table
++    def cmdline(self): return self.kernel_args
++    def device_id(self, path): return self.block_aliases[path]
++    def partition_parent(self, name): return self.parents[name]
++    def loop_file(self, name): return self.loops[name]
++    def diskseq(self, name): return self.sequences[name]
++    def canonical(self, path): return self.aliases.get(path, path)
++    def exists(self, path): return path not in self.missing
++    def hardware_disk(self, name): return name not in self.virtual
++    def is_block(self, path): return path in self.block_aliases
++    def btrfs_members(self, path): return self.btrfs[path]
++    def filesystem(self, path): return self.filesystems.get(path, '')
++    def swaps(self): return self.swap_nodes
++    def links(self, name, directory): return getattr(self, directory).get(name, ())
++
++
++class StorageTests(unittest.TestCase):
++    def direct_root(self):
++        sys = Topology()
++        sys.add('nvme0n1', '259:0')
++        sys.add('nvme0n1p2', '259:2', 'part')
++        sys.parents['nvme0n1p2'] = 'nvme0n1'
++        sys.add('vda', '254:0')
++        sys.mount('/', '259:2', 'ext4')
++        return sys
++
++    def test_target_by_alias_and_partition_share_protected_disk(self):
++        sys = self.direct_root()
++        sys.block_aliases['/dev/disk/by-id/live'] = '259:2'
++        inventory = storage.Inventory(sys)
++        self.assertEqual(inventory.snapshot(), {'vda': '254:0:1'})
++        inventory.require(['/dev/vda'], inventory.snapshot(), 'idle')
++        for dev in ('/dev/nvme0n1', '/dev/nvme0n1p2', '/dev/disk/by-id/live'):
++            with self.subTest(dev=dev), self.assertRaisesRegex(storage.Unsafe, 'protected'):
++                inventory.require([dev], inventory.snapshot(), 'device')
++
++    def test_all_dm_raid_and_btrfs_members_are_protected(self):
++        sys = self.direct_root()
++        sys.add('sda', '8:0')
++        sys.add('dm-0', '253:0', 'crypt')
++        sys.add('md0', '9:0', 'raid1')
++        sys.slaves['dm-0'] = ('md0',)
++        sys.slaves['md0'] = ('nvme0n1p2', 'vda')
++        sys.mount('/', '0:50', 'btrfs')
++        sys.btrfs['/'] = ['253:0', '8:0']
++        self.assertEqual(storage.Inventory(sys).protected, {'sda', 'nvme0n1', 'vda'})
++
++    def archiso(self):
++        sys = self.direct_root()
++        sys.kernel_args = 'archisobasedir=arch archisolabel=LINUX'
++        sys.add('loop0', '7:0', 'loop', True)
++        sys.loops['loop0'] = '/run/archiso/bootmnt/arch/x86_64/airootfs.sfs'
++        sys.mount('/run/archiso/bootmnt', '259:2', 'iso9660')
++        sys.mount('/run/archiso/airootfs', '7:0', 'squashfs')
++        sys.mount('/run/archiso/cowspace', '0:50', 'tmpfs')
++        sys.mount('/', '0:51', 'overlay', options='lowerdir=/run/archiso/airootfs,upperdir=/run/archiso/cowspace/upper,workdir=/run/archiso/cowspace/work')
++        return sys
++
++    def test_archiso_overlay_loop_protects_boot_medium(self):
++        sys = self.archiso()
++        self.assertEqual(storage.Inventory(sys).protected, {'nvme0n1'})
++        self.assertEqual(set(storage.Inventory(sys).snapshot()), {'vda'})
++
++    def test_archiso_copy_to_ram_keeps_separately_mounted_boot_media_protected(self):
++        sys = self.archiso()
++        sys.loops['loop0'] = '/run/archiso/cowspace/copy.sfs'
++        self.assertEqual(storage.Inventory(sys).protected, {'nvme0n1'})
++        del sys.mount_table['/run/archiso/bootmnt']
++        with self.assertRaisesRegex(storage.Unsafe, 'boot medium'):
++            storage.Inventory(sys)
++
++    def test_rejects_unresolvable_or_incomplete_mappings(self):
++        for issue in ('loop', 'raid', 'network', 'stacked'):
++            sys = self.archiso()
++            if issue == 'loop':
++                sys.missing.add(sys.loops['loop0'])
++            elif issue == 'raid':
++                sys.add('md0', '9:0', 'raid1')
++                sys.mount('/', '9:0', 'ext4')
++            elif issue == 'network':
++                sys.mount('/', '0:52', 'nfs')
++            else:
++                sys.mount_table['/'] = None
++            with self.subTest(issue=issue), self.assertRaises(storage.Unsafe):
++                storage.Inventory(sys)
++
++    def test_new_or_replaced_disk_is_never_eligible_midrun(self):
++        sys = self.direct_root()
++        snapshot = storage.Inventory(sys).snapshot()
++        sys.sequences['vda'] = '2'
++        sys.add('mmcblk0', '179:0')
++        for dev in ('/dev/vda', '/dev/mmcblk0'):
++            with self.subTest(dev=dev), self.assertRaisesRegex(storage.Unsafe, 'identity changed'):
++                storage.Inventory(sys).require([dev], snapshot, 'idle')
++
++    def test_read_only_and_virtual_disks_do_not_enter_snapshot(self):
++        sys = self.direct_root()
++        sys.add('zram0', '252:0')
++        sys.virtual.add('zram0')
++        sys.add('sda', '8:0', read_only=True)
++        self.assertEqual(set(storage.Inventory(sys).snapshot()), {'vda'})
++
++    def test_raw_wipes_reject_mounted_swap_held_and_inactive_lvm_devices(self):
++        for reason in ('mounted', 'active swap', 'holder', 'physical volume'):
++            sys = self.direct_root()
++            sys.add('vda1', '254:1', 'part')
++            sys.parents['vda1'] = 'vda'
++            if reason == 'mounted':
++                sys.mount('/media/data', '254:1', 'ext4')
++            elif reason == 'active swap':
++                sys.swap_nodes = ['/dev/vda1']
++            elif reason == 'holder':
++                sys.holders['vda1'] = ('dm-0',)
++            else:
++                sys.filesystems['/dev/vda1'] = 'LVM2_member'
++            inventory = storage.Inventory(sys)
++            with self.subTest(reason=reason), self.assertRaisesRegex(storage.Unsafe, reason):
++                inventory.require(['/dev/vda'], inventory.snapshot(), 'idle')
++
++    def test_mount_guard_checks_all_btrfs_members_even_for_different_primary_device(self):
++        sys = self.direct_root()
++        sys.filesystems['/dev/vda'] = 'btrfs'
++        sys.btrfs['/dev/vda'] = ['254:0', '259:2']
++        inventory = storage.Inventory(sys)
++        with self.assertRaisesRegex(storage.Unsafe, 'protected'):
++            inventory.require(['/dev/vda'], inventory.snapshot(), 'filesystem')
++
++    def test_mount_tree_rejects_live_mounts_and_symlink_targets(self):
++        sys = self.direct_root()
++        sys.mount('/mnt/blackarch', '254:0', 'ext4')
++        sys.mount('/mnt/blackarch/proc', '0:100', 'proc')
++        inventory = storage.Inventory(sys)
++        inventory.require_tree('/mnt/blackarch', inventory.snapshot())
++        sys.mount('/mnt/blackarch/boot/efi', '259:2', 'vfat')
++        with self.assertRaisesRegex(storage.Unsafe, 'protected'):
++            inventory.require_tree('/mnt/blackarch', inventory.snapshot())
++        del sys.mount_table['/mnt/blackarch/boot/efi']
++        sys.aliases['/mnt/blackarch/boot'] = '/boot'
++        with self.assertRaisesRegex(storage.Unsafe, 'resolves elsewhere'):
++            inventory.require_tree('/mnt/blackarch', inventory.snapshot())
++
++    def test_vg_query_guards_all_pvs_and_rejects_missing_members(self):
++        script = r"""
++source "$1"
++pvs() { printf '%s\n' '/dev/vda1 | black_pool' "$fixture"; }
++bl_storage() { printf '%s\n' "$@"; }
++fixture=$2
++bl_require_vg black_pool
++"""
++        for row, expected in [(' /dev/vdb1 | black_pool', 0), ('[unknown] | black_pool', 20)]:
++            with self.subTest(row=row):
++                result = subprocess.run(['bash', '-u', '-c', script, '--',
++                                         str(ROOT / 'blacklogic-storage.sh'), row],
++                                        text=True, capture_output=True, timeout=3)
++                self.assertEqual(result.returncode, expected)
++                if expected == 0:
++                    self.assertEqual(result.stdout.splitlines(), ['device', '/dev/vda1', '/dev/vdb1'])
++                else:
++                    self.assertNotIn('/dev/vda1', result.stdout)
++
++    def test_all_storage_entry_points_stop_before_tool_or_write_when_boot_unknown(self):
++        writers = ('blacklogic.sh', 'blacklogic-02-format.sh', 'blacklogic-03-install.sh',
++                   'blacklogic-04-aftermath.sh', 'blacklogic-pool-agent.sh',
++                   'blacklogic-fix-drives.sh', 'blacklogic-fix-mount.sh', 'black_build.sh', 'black_surgery.sh')
++        with tempfile.TemporaryDirectory() as tmp:
++            path = Path(tmp)
++            (path / 'blacklogic-ensure-tools.sh').write_text(
++                'require_root() { :; }; ensure_tools() { echo UNEXPECTED_TOOL_INSTALL; exit 97; }\n')
++            (path / 'blacklogic-storage.sh').write_text(
++                'bl_storage_init() { echo MOCK_UNKNOWN_BOOT >&2; exit 20; }\n')
++            for name in writers:
++                with self.subTest(entry=name):
++                    entry = path / name
++                    entry.write_text((ROOT / name).read_text())
++                    proc = subprocess.run(['bash', str(entry)], capture_output=True, text=True, timeout=3)
++                    self.assertEqual(proc.returncode, 20, proc.stdout + proc.stderr)
++                    self.assertIn('MOCK_UNKNOWN_BOOT', proc.stderr)
++                    self.assertNotIn('UNEXPECTED_TOOL_INSTALL', proc.stdout)
++
++
++if __name__ == '__main__':
++    unittest.main()
