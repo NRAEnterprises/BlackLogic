@@ -6,7 +6,7 @@ set -uo pipefail
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 warn() { echo "[$(date +%H:%M:%S)] WARNING: $*" >&2; }
-fail() { echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
+fail() { aftermath_recover; echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
 AFTERMATH_ERRORS=0
 
 # ---------------------------------------------------------------

@@ -44,6 +44,9 @@ env_recover() {
 }
 trap env_recover ERR
 
+# Non-fatal error reporter — logs and continues instead of dying.
+env_fail() { env_warn "$*"; return 0; }
+
 # --- Section 1: USB Power Management ---
 echo "Configuring USB power management..."
 for i in /sys/bus/usb/devices/*/power/control; do

@@ -42,7 +42,7 @@ mkdir -p /tmp
 : > "$PROGRESS_FILE"
 warn() { FORMAT_ERRORS=$((FORMAT_ERRORS + 1)); echo "WARNING: $*" >&2; }
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
-fail() { echo "FATAL: $*" >&2; exit 1; }
+fail() { format_recover; echo "FATAL: $*" >&2; exit 1; }
 format_exit_notice() {
     local status=$?
     if [ "$status" -ne 0 ] && [ "$FORMAT_STARTED" -eq 1 ]; then

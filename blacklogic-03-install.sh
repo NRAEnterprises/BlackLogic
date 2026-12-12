@@ -49,7 +49,7 @@ install_recover() {
 trap install_recover ERR
 
 # Stage 3 exit codes are consumed directly by blacklogic.sh, not parsed from logs.
-stage_fail() { local status="$1"; shift; echo "FATAL: $*" >&2; exit "$status"; }
+stage_fail() { local status="$1"; shift; install_recover; echo "FATAL: $*" >&2; exit "$status"; }
 source "$SCRIPT_DIR/blacklogic-install-recovery.sh" || { warn "Could not load Stage 3 recovery helpers; continuing without them."; }
 
 bl_require tree "$MOUNT_DIR" || warn "Could not validate target mount tree."

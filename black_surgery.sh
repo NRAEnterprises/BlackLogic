@@ -26,7 +26,7 @@ SURGERY_ERRORS=0
 
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
 warn() { SURGERY_ERRORS=$((SURGERY_ERRORS + 1)); echo "[$(date +%H:%M:%S)] WARNING: $*" >&2; }
-fail() { echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
+fail() { cleanup_and_fallback; echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------
 # Trap handler: on any error, attempt cleanup and recovery instead of dying.
