@@ -49,7 +49,12 @@ class Linux:
         return f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}'
 
     def links(self, name, directory):
-        return tuple(p.name for p in (self.sys / name / directory).iterdir())
+        # A device may have no such directory (e.g. a partition has no
+        # 'slaves'). That is normal and means zero entries, not a failure.
+        try:
+            return tuple(p.name for p in (self.sys / name / directory).iterdir())
+        except OSError:
+            return ()
 
     def partition_parent(self, name):
         node = self.sys / name
