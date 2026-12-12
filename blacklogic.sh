@@ -17,6 +17,29 @@ ensure_tools bash fuser pkill systemctl modprobe swapon mkswap parted wipefs pvc
 LOG_FILE="/var/log/blacklogic.log"
 mkdir -p "$(dirname "$LOG_FILE")"; touch "$LOG_FILE"
 log() { echo "$*" | tee -a "$LOG_FILE"; }
+MAX_RETRY=3
+LAST_STAGE_STATUS=0
+
+# Run a stage with retries. Returns 0 on success, 1 when all attempts exhausted.
+# LAST_STAGE_STATUS holds the exit code of the final attempt for callers that need it.
+run_with_retry() {
+    local name="$1"; shift
+    local attempt=0
+    local -a status
+    LAST_STAGE_STATUS=0
+    while [ "$attempt" -lt "$MAX_RETRY" ]; do
+        attempt=$((attempt + 1))
+        log ">>> $name (attempt $attempt/$MAX_RETRY)"
+        "$@" 2>&1 | tee -a "$LOG_FILE"
+        status=("${PIPESTATUS[@]}")
+        LAST_STAGE_STATUS="${status[0]}"
+        [ "${status[0]}" -eq 0 ] && return 0
+        log "   $name attempt $attempt failed (exit ${status[0]}); retrying..."
+        sleep 2
+    done
+    return 1
+}
+
 log "========================================"
 log "      BLACKLOGIC ORCHESTRATOR"
 log "      $(date)"
@@ -24,24 +47,27 @@ log "========================================"
 log ">>> Keep-Awake Lock"
 "$SCRIPT_DIR/blacklogic-keep-awake.sh" 2>&1 | tee -a "$LOG_FILE" || true
 log ">>> Stage 1: Environment"
-"$SCRIPT_DIR/blacklogic-01-env.sh" 2>&1 | tee -a "$LOG_FILE" || { log "FATAL: Env."; exit 1; }
+run_with_retry "Stage 1: Environment" "$SCRIPT_DIR/blacklogic-01-env.sh" || { log "FATAL: Environment failed after $MAX_RETRY attempts."; exit 1; }
 log ">>> Stage 2: Format"
-"$SCRIPT_DIR/blacklogic-02-format.sh" 2>&1 | tee -a "$LOG_FILE"
-format_status=("${PIPESTATUS[@]}")
-if [ "${format_status[0]}" -eq 20 ]; then
+run_with_retry "Stage 2: Format" "$SCRIPT_DIR/blacklogic-02-format.sh"
+if [ "$LAST_STAGE_STATUS" -eq 20 ]; then
     log "FATAL: Format stopped by the storage guard."
     exit 20
-elif [ "${format_status[0]}" -eq 2 ]; then
+elif [ "$LAST_STAGE_STATUS" -eq 2 ]; then
     log "Installation canceled: no drives selected."
     exit 2
-elif [ "${format_status[0]}" -ne 0 ] || [ "${format_status[1]}" -ne 0 ]; then
-    log "FATAL: Format failed. No automatic disk cleanup or retry was attempted. See /var/log/blacklogic-format.log."
+elif [ "$LAST_STAGE_STATUS" -ne 0 ]; then
+    log "FATAL: Format failed after $MAX_RETRY attempts. See /var/log/blacklogic-format.log."
     exit 1
 fi
 log ">>> Stage 2.5: Pool Agent"
-"$SCRIPT_DIR/blacklogic-pool-agent.sh" 2>&1 | tee -a "$LOG_FILE"
-pool_status=("${PIPESTATUS[@]}")
-[ "${pool_status[0]}" -ne 20 ] || exit 20
+run_with_retry "Stage 2.5: Pool Agent" "$SCRIPT_DIR/blacklogic-pool-agent.sh"
+if [ "$LAST_STAGE_STATUS" -ne 20 ]; then
+    log "Pool agent completed (exit $LAST_STAGE_STATUS)."
+else
+    log "FATAL: Pool agent stopped by the storage guard."
+    exit 20
+fi
 log ">>> Stage 3: Install"
 run_install() {
     "$SCRIPT_DIR/blacklogic-03-install.sh" 2>&1 | tee -a "$LOG_FILE"
@@ -51,14 +77,14 @@ run_install() {
 }
 BOOTSTRAP_URL=https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst
 export BOOTSTRAP_URL
-run_install
-install_status=$?
+run_with_retry "Stage 3: Install" run_install || { log "FATAL: Install failed after $MAX_RETRY attempts."; exit 1; }
+install_status=$LAST_STAGE_STATUS
 if [ "$install_status" -eq 21 ]; then
     log "Bootstrap transport failed. Checking the live network against the bootstrap URL."
     if timeout -k 5s 60s "$SCRIPT_DIR/blacklogic-fix-network.sh" --bootstrap "$BOOTSTRAP_URL" 2>&1 | tee -a "$LOG_FILE"; then
-        log "Bootstrap URL reachable. Retrying once, before any configuration prompts."
-        run_install
-        install_status=$?
+        log "Bootstrap URL reachable. Retrying install after network recovery."
+        run_with_retry "Stage 3: Install (post-network-recovery)" run_install || { log "FATAL: Install still failed after network recovery."; exit 21; }
+        install_status=$LAST_STAGE_STATUS
     fi
 fi
 case "$install_status" in
@@ -73,9 +99,13 @@ case "$install_status" in
 esac
 [ "$install_status" -eq 0 ] || exit "$install_status"
 log ">>> Stage 4: Aftermath"
-"$SCRIPT_DIR/blacklogic-04-aftermath.sh" 2>&1 | tee -a "$LOG_FILE"
-after_status=("${PIPESTATUS[@]}")
-[ "${after_status[0]}" -ne 20 ] || exit 20
-[ "${after_status[0]}" -eq 0 ] && [ "${after_status[1]}" -eq 0 ] || { log "FATAL: Aftermath."; exit 1; }
+run_with_retry "Stage 4: Aftermath" "$SCRIPT_DIR/blacklogic-04-aftermath.sh" || { log "FATAL: Aftermath failed after $MAX_RETRY attempts."; exit 1; }
+if [ "$LAST_STAGE_STATUS" -ne 20 ]; then
+    log "Aftermath completed (exit $LAST_STAGE_STATUS)."
+else
+    log "FATAL: Aftermath stopped by the storage guard."
+    exit 20
+fi
+[ "${LAST_STAGE_STATUS}" -eq 0 ] || { log "FATAL: Aftermath."; exit 1; }
 log "   SUCCESS: BlackLogic Pipeline Complete"
 log "   Log: $LOG_FILE"
