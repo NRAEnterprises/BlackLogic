@@ -7,9 +7,28 @@ done
 [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
 [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
 require_root
+if [ "${1:-}" = --bootstrap ]; then
+    [ "$#" -eq 2 ] || exit 1
+    probe() { wget --spider --tries=1 --timeout=5 "$1"; }
+    probe "$2" && exit 0
+    # Do not install packages, rewrite mirrors, or start another network manager.
+    for service in NetworkManager.service systemd-networkd.service dhcpcd.service; do
+        if systemctl is-active --quiet "$service"; then
+            systemctl restart "$service" || exit 1
+            for attempt in 1 2 3; do
+                sleep 2
+                probe "$2" && exit 0
+            done
+            break
+        fi
+    done
+    echo "Bootstrap URL still unreachable; no retry authorized." >&2
+    exit 1
+fi
 ensure_tools ping systemctl dhclient dhcpcd reflector 2>/dev/null || true
 
-[ -f /tmp/blacklogic-state ] && . /tmp/blacklogic-state
+HOST_INIT=unknown
+[ ! -d /run/systemd/system ] || HOST_INIT=systemd
 
 echo "=== FIXER: Network ==="
 if ping -c1 -W3 archlinux.org &>/dev/null; then

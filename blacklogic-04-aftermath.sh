@@ -7,6 +7,13 @@ for _src in "${ZSH_SOURCE:-}" "${BASH_SOURCE:-}" "${KSH_SOURCE:-}" "$0"; do
 done
 [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
 [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
+require_root
+source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
+bl_storage_init
+bl_require tree "$MOUNT_DIR"
+ROOT_PATH="/dev/$VG_NAME/blacklogic"
+bl_require_vg "$VG_NAME"
+bl_require filesystem "$ROOT_PATH"
 ensure_tools lvs mount umount arch-chroot modprobe swapon mkswap 2>/dev/null || true
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 echo "=== Stage 4: Aftermath ==="
@@ -15,7 +22,8 @@ echo "=== Stage 4: Aftermath ==="
 echo "Configuring ZRAM..."
 modprobe zram 2>/dev/null || { echo "WARNING: Failed to load zram module"; }
 sleep 0.5
-if [ -e /dev/zram0 ] && ! swapon --show 2>/dev/null | grep -q "/dev/zram0"; then
+if [ -b /dev/zram0 ] && [ "$(lsblk -dn -o KNAME /dev/zram0)" = zram0 ] &&
+    [ "$(readlink -f /sys/class/block/zram0)" = /sys/devices/virtual/block/zram0 ] && ! swapon --show 2>/dev/null | grep -q "/dev/zram0"; then
     TOTAL_RAM_KB=$(grep MemTotal /proc/meminfo | awk '{print $2}')
     ZRAM_SIZE=$(( (TOTAL_RAM_KB * 1024) / 2 ))
     echo "$ZRAM_SIZE" > /sys/block/zram0/disksize 2>/dev/null || { echo "WARNING: Failed to set zram disksize"; }
@@ -27,22 +35,22 @@ sleep 0.5
 
 # --- Section 2: Mount root if needed ---
 if ! mountpoint -q "$MOUNT_DIR"; then
-    ROOT_LV=$(lvs --noheadings -o lv_name "$VG_NAME" 2>/dev/null | grep -v "$POOL_NAME" | grep -v "\[" | head -n1 | tr -d ' ' || true)
-    [ -z "$ROOT_LV" ] && { echo "No root LV."; exit 1; }
     mkdir -p "$MOUNT_DIR"
-    if ! mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "/dev/$VG_NAME/$ROOT_LV" "$MOUNT_DIR"; then
-        if ! mount "/dev/$VG_NAME/$ROOT_LV" "$MOUNT_DIR"; then
+    if ! mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR"; then
+        if ! mount "$ROOT_PATH" "$MOUNT_DIR"; then
             echo "Failed to mount root LV"
             exit 1
         fi
     fi
 fi
-[ ! -f "$MOUNT_DIR/etc/os-release" ] && { echo "OS missing."; umount -R "$MOUNT_DIR" 2>/dev/null; exit 1; }
-
 # --- Section 3: Post-install script ---
+bl_require tree "$MOUNT_DIR"
+source_device=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR") || bl_storage_die 'no target root in aftermath'
+[ "${source_device%%\[*}" -ef "$ROOT_PATH" ] || bl_storage_die 'unexpected target root in aftermath'
+[ -f "$MOUNT_DIR/etc/os-release" ] || { echo "OS missing."; exit 1; }
 if [ -f /usr/local/bin/black_aftermath.sh ]; then
     cp /usr/local/bin/black_aftermath.sh "$MOUNT_DIR/root/black_aftermath.sh"
-    if ! arch-chroot "$MOUNT_DIR" /bin/bash -c "bash /root/black_aftermath.sh"; then
+    if ! arch-chroot "$MOUNT_DIR" /usr/bin/env BLACKLOGIC_AFTER_GUARD=1 /bin/bash /root/black_aftermath.sh; then
         echo "WARNING: Aftermath script had errors."
     fi
 fi

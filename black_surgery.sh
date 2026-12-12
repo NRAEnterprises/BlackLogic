@@ -12,6 +12,8 @@ done
 [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
 [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
 require_root
+source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
+bl_storage_init
 ensure_tools vgscan vgchange lvs lvcreate lvextend lvremove mkfs.btrfs mount umount btrfs arch-chroot grub-install grub-mkconfig efibootmgr 2>/dev/null || true
 
 # --- Variables ---
@@ -20,15 +22,14 @@ POOL_VOL_NAME="blacklogic"
 MAIN_ROOT="/dev/$VG_NAME/$POOL_VOL_NAME"
 MOUNT_DIR="/mnt/blackarch"
 NEW_SIZE="${SURGERY_SIZE:-64GiB}"
-STATE_FILE="/tmp/blacklogic-state"
 LOG_FILE="/var/log/blacklogic-surgery.log"
 
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
 warn() { echo "[$(date +%H:%M:%S)] WARNING: $*" >&2; }
 fail() { echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
 
-# --- Load state ---
-[ -f "$STATE_FILE" ] && source "$STATE_FILE"
+bl_require tree "$MOUNT_DIR"
+bl_require_vg "$VG_NAME"
 
 # --- Trap Handler ---
 cleanup_and_fallback() {
@@ -53,7 +54,6 @@ trap cleanup_and_fallback ERR
 # --- Execution Body ---
 
 echo "1. Activating LVM..."
-vgscan --mknodes >/dev/null 2>&1 || true
 vgchange -ay "$VG_NAME" >/dev/null 2>&1 || true
 udevadm settle >/dev/null 2>&1 || true
 sleep 1
@@ -63,18 +63,12 @@ EFI_PART="${EFI_PART:-}"
 BOOT_PART="${BOOT_PART:-}"
 
 if [ -z "$EFI_PART" ]; then
-    EFI_PART=$(blkid -t LABEL="BLACK-EFI" -o device 2>/dev/null | head -n1)
-    [ -z "$EFI_PART" ] && EFI_PART=$(blkid -t LABEL="black_EFI" -o device 2>/dev/null | head -n1)
+    EFI_PART=$(bl_safe_label BLACK-EFI black_EFI) || fail "No unique safe EFI partition."
 fi
 if [ -z "$BOOT_PART" ]; then
-    BOOT_PART=$(blkid -t LABEL="black_boot" -o device 2>/dev/null | head -n1)
+    BOOT_PART=$(bl_safe_label black_boot) || fail "No unique safe boot partition."
 fi
-
-if [ -z "$EFI_PART" ] || [ -z "$BOOT_PART" ]; then
-    echo "ERROR: EFI or BOOT partition not found" >&2
-    echo "Use blkid to find partitions and set EFI_PART and BOOT_PART environment variables" >&2
-    exit 1
-fi
+bl_require filesystem "$MAIN_ROOT" "$BOOT_PART" "$EFI_PART"
 
 echo "2. Preparing directories and unmounting leftovers..."
 mkdir -p "$MOUNT_DIR"
@@ -104,6 +98,7 @@ mount --bind /dev "${MOUNT_DIR}/dev" || { echo "Failed to bind dev"; exit 1; }
 mount --bind /proc "${MOUNT_DIR}/proc" || { echo "Failed to bind proc"; exit 1; }
 mount --bind /sys "${MOUNT_DIR}/sys" || { echo "Failed to bind sys"; exit 1; }
 
+bl_require tree "$MOUNT_DIR"
 echo "6. Rebuilding Initramfs and GRUB..."
 arch-chroot "$MOUNT_DIR" /bin/bash -c "
     set -e

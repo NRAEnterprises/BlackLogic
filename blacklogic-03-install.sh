@@ -7,6 +7,8 @@ done
 [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
 [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
 require_root
+source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
+bl_storage_init
 ensure_tools mkfs.fat mkfs.btrfs parted btrfs arch-chroot wget tar zstd mount umount 2>/dev/null || true
 
 VG_NAME="black_pool"
@@ -14,93 +16,134 @@ POOL_NAME="black_pool"
 POOL_VOL_NAME="blacklogic"
 MOUNT_DIR="/mnt/blackarch"
 LOG_FILE="/var/log/blacklogic.log"
-STATE_FILE="/tmp/blacklogic-state"
+STATE_FILE=$(bl_state_path) || exit 20
 
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
 warn() { echo "[$(date +%H:%M:%S)] WARNING: $*" >&2; }
 fail() { echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
+# Stage 3 exit codes are consumed directly by blacklogic.sh, not parsed from logs.
+stage_fail() { local status="$1"; shift; echo "FATAL: $*" >&2; exit "$status"; }
+source "$SCRIPT_DIR/blacklogic-install-recovery.sh" || fail "Could not load Stage 3 recovery helpers."
 
-[ -f "$STATE_FILE" ] && source "$STATE_FILE"
+bl_require tree "$MOUNT_DIR"
+bl_require_vg "$VG_NAME"
 
-vgscan >/dev/null 2>&1 || true
 vgchange -ay "$VG_NAME" >/dev/null 2>&1 || true
 udevadm settle >/dev/null 2>&1 || true
 sleep 1
 
 ROOT_PATH="/dev/$VG_NAME/$POOL_VOL_NAME"
-[ -b "$ROOT_PATH" ] || { echo "Root LV not found: $ROOT_PATH"; exit 1; }
+[ -b "$ROOT_PATH" ] || stage_fail 20 "Root LV not found: $ROOT_PATH"
 
-EFI_PART="${EFI_PART:-}"
-BOOT_PART="${BOOT_PART:-}"
+EFI_PART=$(bl_state_get EFI_PART) || exit 20
+BOOT_PART=$(bl_state_get BOOT_PART) || exit 20
 
 if [ -z "$EFI_PART" ]; then
-    EFI_PART=$(blkid -t LABEL="black_EFI" -o device 2>/dev/null | head -n1)
-    [ -z "$EFI_PART" ] && EFI_PART=$(blkid -t LABEL="BLACK-EFI" -o device 2>/dev/null | head -n1)
+    EFI_PART=$(bl_safe_label black_EFI BLACK-EFI) || stage_fail 23 "No unique safe EFI partition found."
 fi
 if [ -z "$BOOT_PART" ]; then
-    BOOT_PART=$(blkid -t LABEL="black_boot" -o device 2>/dev/null | head -n1)
+    BOOT_PART=$(bl_safe_label black_boot) || stage_fail 23 "No unique safe boot partition found."
 fi
+bl_require filesystem "$ROOT_PATH" "$BOOT_PART" "$EFI_PART"
 
 log "Root: $ROOT_PATH | Boot: ${BOOT_PART:-none} | EFI: ${EFI_PART:-none}"
 
 mkdir -p "$MOUNT_DIR"
 if ! mountpoint -q "$MOUNT_DIR"; then
-    if ! mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR" 2>/dev/null; then
-        # Root LV has no btrfs (or no @ subvolume) - (re)create it.
-        echo "Root LV missing btrfs/@ subvolume; (re)creating on $ROOT_PATH..."
-        mkfs.btrfs -f "$ROOT_PATH" || { echo "Root mkfs failed."; exit 1; }
-        mount -o compress=zstd:3 "$ROOT_PATH" "$MOUNT_DIR" || { echo "Root mount failed."; exit 1; }
-        btrfs subvolume create "$MOUNT_DIR/@" 2>/dev/null || true
-        umount "$MOUNT_DIR" 2>/dev/null || true
-        mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR" || { echo "Root mount failed."; exit 1; }
-    fi
+    mount -o subvol=@,compress=zstd:3,noatime,discard=async,space_cache=v2 "$ROOT_PATH" "$MOUNT_DIR" ||
+        stage_fail 20 "Unable to mount $ROOT_PATH subvolume @ at $MOUNT_DIR; existing data was not reformatted."
 fi
+root_source=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR") || stage_fail 20 "Target root is not mounted."
+[ "${root_source%%\[*}" -ef "$ROOT_PATH" ] || stage_fail 20 "Target root mount is not $ROOT_PATH."
+bl_require tree "$MOUNT_DIR"
+# Never extract or run a chroot across a previously mounted, unrelated boot tree.
+for item in boot boot/efi; do
+    if mountpoint -q "$MOUNT_DIR/$item"; then
+        expected="$BOOT_PART"
+        [ "$item" != boot/efi ] || expected="$EFI_PART"
+        mounted=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR/$item") || stage_fail 20 "Mount disappeared at $item."
+        [ "${mounted%%\[*}" -ef "$expected" ] || stage_fail 20 "Unexpected existing mount at $item."
+    fi
+done
 
 if [ ! -f "$MOUNT_DIR/etc/os-release" ]; then
     log "Bootstrapping Arch base..."
-    wget -q -O /tmp/bootstrap.tar.zst https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst || { echo "Download failed."; exit 1; }
-    tar -I zstd -xpf /tmp/bootstrap.tar.zst -C "$MOUNT_DIR" --strip-components=1 || { echo "Extract failed."; exit 1; }
-    cp /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf" 2>/dev/null || true
+    bootstrap_url="${BOOTSTRAP_URL:-https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst}"
+    bootstrap_file=$(mktemp) || fail "Could not create bootstrap archive temp file."
+    trap 'rm -f -- "$bootstrap_file"' EXIT
+    timeout -k 5s 20m wget --timeout=30 --tries=1 -O "$bootstrap_file" "$bootstrap_url"
+    download_status=$?
+    case "$download_status" in
+        0) ;;
+        4|124) stage_fail 21 "Bootstrap download transport failed or timed out (exit $download_status)." ;;
+        *) fail "Bootstrap download failed (exit $download_status); check TLS, server response, and local storage." ;;
+    esac
+    tar -I zstd -xpf "$bootstrap_file" -C "$MOUNT_DIR" --strip-components=1 || fail "Bootstrap archive extraction failed."
+    rm -f -- "$bootstrap_file"
+    trap - EXIT
+    bl_require tree "$MOUNT_DIR"
+    cp --remove-destination /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf" 2>/dev/null || true
     # Add BlackArch repository
-    arch-chroot "$MOUNT_DIR" /bin/bash -c '
-        curl -s https://blackarch.org/strap.sh -o /tmp/strap.sh 2>/dev/null || wget -q -O /tmp/strap.sh https://blackarch.org/strap.sh
+    timeout -k 5s 5m arch-chroot "$MOUNT_DIR" /bin/bash -c '
+        curl -fsS --max-time 30 https://blackarch.org/strap.sh -o /tmp/strap.sh || wget --timeout=15 --tries=1 -q -O /tmp/strap.sh https://blackarch.org/strap.sh || exit 1
         chmod +x /tmp/strap.sh
         /tmp/strap.sh || echo "BlackArch strap skipped (keyring unavailable)"
     ' 2>/dev/null || true
 fi
 
+bl_require tree "$MOUNT_DIR"
 if [ -n "$BOOT_PART" ] && [ -b "$BOOT_PART" ]; then
     mkdir -p "$MOUNT_DIR/boot"
-    mountpoint -q "$MOUNT_DIR/boot" || mount "$BOOT_PART" "$MOUNT_DIR/boot" || { echo "Boot mount failed."; exit 1; }
+    mountpoint -q "$MOUNT_DIR/boot" || mount "$BOOT_PART" "$MOUNT_DIR/boot" || stage_fail 20 "Boot mount failed: $BOOT_PART"
 fi
 if [ -n "$EFI_PART" ] && [ -b "$EFI_PART" ]; then
+    bl_require tree "$MOUNT_DIR"
     mkdir -p "$MOUNT_DIR/boot/efi"
-    mountpoint -q "$MOUNT_DIR/boot/efi" || mount "$EFI_PART" "$MOUNT_DIR/boot/efi" || { echo "EFI mount failed."; exit 1; }
-    mountpoint -q "$MOUNT_DIR/boot/efi" || { echo "CRITICAL: EFI not mounted."; exit 1; }
+    mountpoint -q "$MOUNT_DIR/boot/efi" || mount "$EFI_PART" "$MOUNT_DIR/boot/efi" || stage_fail 20 "EFI mount failed: $EFI_PART"
+    mountpoint -q "$MOUNT_DIR/boot/efi" || stage_fail 20 "EFI not mounted: $EFI_PART"
     log "EFI verified mounted: $EFI_PART"
 fi
 
 for d in dev proc sys run; do
-    mountpoint -q "$MOUNT_DIR/$d" || mount --bind "/$d" "$MOUNT_DIR/$d" || { echo "Bind mount $d failed."; exit 1; }
+    mountpoint -q "$MOUNT_DIR/$d" || mount --bind "/$d" "$MOUNT_DIR/$d" || stage_fail 20 "Bind mount $d failed."
 done
+
+verify_efi_mount() {
+    local efi_source
+    [ -n "$EFI_PART" ] && [ -b "$EFI_PART" ] || stage_fail 23 "No EFI block device was found."
+    efi_source=$(findmnt -n -o SOURCE --mountpoint "$MOUNT_DIR/boot/efi") || stage_fail 23 "EFI mount is missing."
+    [ "$efi_source" -ef "$EFI_PART" ] || stage_fail 23 "Unexpected EFI source: $efi_source (expected $EFI_PART)."
+    [ "$(findmnt -n -o FSTYPE --mountpoint "$MOUNT_DIR/boot/efi")" = vfat ] || stage_fail 23 "EFI mount is not vfat."
+    case ",$(findmnt -n -o OPTIONS --mountpoint "$MOUNT_DIR/boot/efi")," in
+        *,rw,*) ;;
+        *) stage_fail 23 "EFI filesystem is not mounted writable; not forcing a remount." ;;
+    esac
+}
+verify_efi_mount
+verify_boot_mount || stage_fail 23 "Unexpected or missing mount at target /boot."
+
+bl_require tree "$MOUNT_DIR"
 
 # Interactive system configuration
 echo "=== System Configuration ==="
 
 # Hostname
 echo "Enter hostname (default: blackarch):"
-read -r HOSTNAME_INPUT < /dev/tty
+read -r -t 300 HOSTNAME_INPUT < /dev/tty || stage_fail 2 "Console input canceled or timed out."
 HOSTNAME=${HOSTNAME_INPUT:-blackarch}
+[[ "$HOSTNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || stage_fail 24 "Invalid hostname."
 
 # Username
 echo "Enter username for the primary user (default: user):"
-read -r USERNAME_INPUT < /dev/tty
+read -r -t 300 USERNAME_INPUT < /dev/tty || stage_fail 2 "Console input canceled or timed out."
 USERNAME=${USERNAME_INPUT:-user}
+[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || stage_fail 24 "Invalid username."
 
 # Timezone
 echo "Enter timezone (default: UTC, e.g. America/New_York):"
-read -r TIMEZONE_INPUT < /dev/tty
+read -r -t 300 TIMEZONE_INPUT < /dev/tty || stage_fail 2 "Console input canceled or timed out."
 TIMEZONE=${TIMEZONE_INPUT:-UTC}
+[[ "$TIMEZONE" =~ ^[a-zA-Z0-9_+/-]+$ && "$TIMEZONE" != /* ]] || stage_fail 24 "Invalid timezone."
 
 # Display Manager selection
 echo "Select display manager:"
@@ -109,7 +152,7 @@ echo "  2) SDDM (KDE Display Manager)"
 echo "  3) LightDM (Light Display Manager)"
 echo "  4) LXDM (LXDE Display Manager)"
 echo "  5) None (no display manager)"
-read -r -p "Choice [1-5]: " DM_CHOICE < /dev/tty
+read -r -t 300 -p "Choice [1-5]: " DM_CHOICE < /dev/tty || stage_fail 2 "Console input canceled or timed out."
 case "$DM_CHOICE" in
     1) DM_PACKAGE="gdm" ;;
     2) DM_PACKAGE="sddm" ;;
@@ -129,7 +172,7 @@ echo "  5) LXDE"
 echo "  6) i3 (tiling)"
 echo "  7) Sway (Wayland tiling)"
 echo "  8) Hyprland (Wayland tiling)"
-read -r -p "Choice [1-8]: " DE_CHOICE < /dev/tty
+read -r -t 300 -p "Choice [1-8]: " DE_CHOICE < /dev/tty || stage_fail 2 "Console input canceled or timed out."
 case "$DE_CHOICE" in
     1) DE_PACKAGE="" ;;
     2) DE_PACKAGE="xfce4 xfce4-goodies" ;;
@@ -144,49 +187,29 @@ esac
 
 # SSH setup
 echo "Set up SSH server? (y/n, default: y):"
-read -r SSH_INPUT < /dev/tty
+read -r -t 300 SSH_INPUT < /dev/tty || stage_fail 2 "Console input canceled or timed out."
 case "${SSH_INPUT:-y}" in
     [Yy]*|[Yy][Ee][Ss]*) SETUP_SSH="yes" ;;
     *) SETUP_SSH="no" ;;
 esac
 
-# Save configuration to state file
-echo "HOSTNAME=$HOSTNAME" >> "$STATE_FILE"
-echo "USERNAME=$USERNAME" >> "$STATE_FILE"
-echo "TIMEZONE=$TIMEZONE" >> "$STATE_FILE"
-echo "DM_PACKAGE=$DM_PACKAGE" >> "$STATE_FILE"
-echo "DE_PACKAGE=\"$DE_PACKAGE\"" >> "$STATE_FILE"
-echo "SETUP_SSH=$SETUP_SSH" >> "$STATE_FILE"
-
+bl_require tree "$MOUNT_DIR"
 # Pre-configure mirrorlist on host side (will be copied to chroot)
 mkdir -p "$MOUNT_DIR/etc/pacman.d"
 printf 'Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\nServer = https://mirrors.edge.kernel.org/archlinux/$repo/os/$arch\nServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > "$MOUNT_DIR/etc/pacman.d/mirrorlist"
 
-if [ ! -f "$MOUNT_DIR/etc/os-release" ]; then
-    log "Bootstrapping Arch base..."
-    wget -q -O /tmp/bootstrap.tar.zst https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst || { echo "Download failed."; exit 1; }
-    tar -I zstd -xpf /tmp/bootstrap.tar.zst -C "$MOUNT_DIR" --strip-components=1 || { echo "Extract failed."; exit 1; }
-    cp /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf" 2>/dev/null || true
-    # Add BlackArch repository
-    arch-chroot "$MOUNT_DIR" /bin/bash -c '
-        curl -s https://blackarch.org/strap.sh -o /tmp/strap.sh 2>/dev/null || wget -q -O /tmp/strap.sh https://blackarch.org/strap.sh
-        chmod +x /tmp/strap.sh
-        /tmp/strap.sh || echo "BlackArch strap skipped (keyring unavailable)"
-    ' 2>/dev/null || true
-fi
-
 # Always initialize pacman and install packages (idempotent with --needed)
 log "Initializing pacman..."
-arch-chroot "$MOUNT_DIR" /bin/bash -c '
+timeout -k 15s 10m arch-chroot "$MOUNT_DIR" /bin/bash -ec '
     pacman-key --init
     pacman-key --populate archlinux
     pacman -Sy --noconfirm archlinux-keyring
-' || { echo "pacman init failed."; exit 1; }
+' || stage_fail 22 "Pacman initialization failed or timed out."
 
 log "Installing core packages..."
 # Load firmware list
 FIRMWARE_PKGS="linux-firmware"
-if [ -f "$STATE_FILE.firmware" ]; then
+if [ -n "$STATE_FILE" ] && [ -f "$STATE_FILE.firmware" ]; then
     FIRMWARE_PKGS=$(cat "$STATE_FILE.firmware" | tr '\n' ' ')
 fi
 
@@ -206,7 +229,12 @@ BASE_PKGS="$BASE_PKGS openssh rsync"
 [ -n "$DE_PACKAGE" ] && BASE_PKGS="$BASE_PKGS $DE_PACKAGE"
 
 # Server tools
-BASE_PKGS="$BASE_PKGS nginx apache postgresql redis mongodb"
+BASE_PKGS="$BASE_PKGS nginx apache postgresql redis"
+if arch-chroot "$MOUNT_DIR" pacman -Si mongodb >/dev/null 2>&1; then
+    BASE_PKGS="$BASE_PKGS mongodb"
+else
+    warn "Optional mongodb package is unavailable in the configured repositories; skipping it."
+fi
 
 # Container/VM tools
 BASE_PKGS="$BASE_PKGS docker podman qemu libvirt virt-manager"
@@ -247,48 +275,12 @@ BASE_PKGS="$BASE_PKGS rofi dmenu wofi"
 # Desktop utilities
 BASE_PKGS="$BASE_PKGS xdg-utils xdg-user-dirs"
 
-# Install everything in small chunks with retries.
-# A single monolithic transaction (2+ GiB) times out on slow mirrors and
-# --noconfirm does not answer group/provider selection prompts, so we:
-#   - feed empty lines to accept defaults (group=all, provider=1)
-#   - install in chunks so one failure does not abort everything
-#   - retry each chunk, refreshing mirrors between attempts
-#   - disable the download timeout so large packages can finish
-printf '%s\n' $BASE_PKGS > "$MOUNT_DIR/tmp/blacklogic-pkgs.txt"
-arch-chroot "$MOUNT_DIR" /bin/bash -c '
-    set -u
-    PKGS_FILE=/tmp/blacklogic-pkgs.txt
-    mapfile -t ALL < <(tr " " "\n" < "$PKGS_FILE" | grep -v "^$" | sort -u)
-    total=${#ALL[@]}
-    echo ">>> Package list contains $total entries."
-    chunk=25
-    failed=""
-    i=0
-    while [ $i -lt $total ]; do
-        batch=("${ALL[@]:$i:$chunk}")
-        i=$((i + chunk))
-        ok=0
-        for attempt in 1 2 3; do
-            echo ">>> Installing packages $((i-chunk+1))..$((i)) of $total (attempt $attempt)"
-            if yes "" | pacman -S --noconfirm --needed --disable-download-timeout "${batch[@]}"; then
-                ok=1
-                break
-            fi
-            echo "!!! Chunk failed (attempt $attempt). Refreshing mirrors..."
-            reflector --country-mirror --latest 10 --protocol https --save /etc/pacman.d/mirrorlist 2>/dev/null || true
-            pacman -Syy --noconfirm 2>/dev/null || true
-        done
-        if [ $ok -ne 1 ]; then
-            failed="$failed ${batch[*]}"
-        fi
-    done
-    if [ -n "$failed" ]; then
-        echo "!!! The following packages failed to install after retries:"
-        for p in $failed; do echo "    - $p"; done
-        exit 1
-    fi
-    echo ">>> All $total packages installed."
-' || { echo "Package install failed."; exit 1; }
+# Use bounded batches; recovery applies only to the failed operation.
+mapfile -t package_targets < <(printf '%s\n' $BASE_PKGS | sort -u)
+[ "${#package_targets[@]}" -gt 0 ] || stage_fail 22 "Package list is empty."
+for (( i=0; i<${#package_targets[@]}; i+=25 )); do
+    install_package_targets "${package_targets[@]:$i:25}" || stage_fail 22 "Package batch could not be installed."
+done
 
 # Verification gate: confirm the critical stack is actually present.
 # A previous bug let pacman return success without installing the DE/DM/X
@@ -297,24 +289,31 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c '
 log "Verifying critical packages..."
 CRITICAL="linux linux-firmware lvm2 btrfs-progs grub efibootmgr mkinitcpio networkmanager $DM_PACKAGE $DE_PACKAGE xorg-server mesa"
 MISSING=""
+critical_target_installed() {
+    local target="$1" members
+    local -a group_packages
+    arch-chroot "$MOUNT_DIR" pacman -Qq -- "$target" >/dev/null 2>&1 && return 0
+    # Xfce, GNOME and LXDE can be repository groups rather than package names.
+    members=$(arch-chroot "$MOUNT_DIR" pacman -Sgq -- "$target" 2>/dev/null) || return 1
+    [ -n "$members" ] || return 1
+    mapfile -t group_packages <<< "$members"
+    arch-chroot "$MOUNT_DIR" pacman -Qq -- "${group_packages[@]}" >/dev/null 2>&1
+}
 for pkg in $CRITICAL; do
-    [ -z "$pkg" ] && continue
-    if ! arch-chroot "$MOUNT_DIR" /bin/bash -c "pacman -Q $pkg >/dev/null 2>&1"; then
-        echo "MISSING critical package: $pkg - installing explicitly..."
-        arch-chroot "$MOUNT_DIR" /bin/bash -c "yes \"\" | pacman -S --noconfirm --needed --disable-download-timeout $pkg" 2>&1 | tail -3 || true
+    if ! critical_target_installed "$pkg"; then
+        echo "MISSING critical target: $pkg - installing explicitly..."
+        install_package_targets "$pkg" || stage_fail 22 "Could not repair missing critical package target: $pkg"
+        critical_target_installed "$pkg" || MISSING="$MISSING $pkg"
     fi
-done
-for pkg in $CRITICAL; do
-    [ -z "$pkg" ] && continue
-    arch-chroot "$MOUNT_DIR" /bin/bash -c "pacman -Q $pkg >/dev/null 2>&1" || MISSING="$MISSING $pkg"
 done
 if [ -n "$MISSING" ]; then
     echo "CRITICAL: install incomplete. Missing packages:$MISSING"
     echo "The system will NOT be rebooted. Fix network/mirrors and re-run."
-    exit 1
+    exit 22
 fi
 log "Critical package verification passed."
 
+[ -f "$MOUNT_DIR/usr/share/zoneinfo/$TIMEZONE" ] || stage_fail 24 "Timezone is not available in target."
 log "Configuring system..."
 arch-chroot "$MOUNT_DIR" /bin/bash -c "
     echo '$HOSTNAME' > /etc/hostname
@@ -323,8 +322,6 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c "
     echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen
     locale-gen
     echo 'LANG=en_US.UTF-8' > /etc/locale.conf
-    systemctl enable NetworkManager
-    systemctl enable sshd
     systemctl enable nftables
     systemctl enable chronyd
     systemctl enable fail2ban
@@ -333,26 +330,10 @@ arch-chroot "$MOUNT_DIR" /bin/bash -c "
     printf 'activation {\n thin_pool_autoextend_threshold = 70\n thin_pool_autoextend_percent = 20\n}\n' >> /etc/lvm/lvm.conf
     sed -i 's/^MODULES=.*/MODULES=(btrfs)/' /etc/mkinitcpio.conf
     sed -i 's/^HOOKS=.*/HOOKS=(base udev autodetect modconf block lvm2 filesystems keyboard)/' /etc/mkinitcpio.conf
-" || { echo "Config failed."; exit 1; }
+" || stage_fail 24 "System configuration failed."
 
-# Verify essential units were actually enabled; create the wants symlinks
-# manually if `systemctl enable` was a no-op inside the chroot. This is the
-# most common reason a freshly installed system has no network at first boot.
-log "Verifying enabled services..."
-for svc in NetworkManager sshd nftables chronyd fail2ban; do
-    if [ ! -f "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/${svc}.service" ] && \
-       [ ! -f "$MOUNT_DIR/etc/systemd/system/${svc}.service" ]; then
-        warn "$svc not enabled; creating symlink manually."
-        mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
-        ln -sf "/usr/lib/systemd/system/${svc}.service" "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/${svc}.service" 2>/dev/null || true
-    fi
-done
-# NetworkManager must be enabled for the installed system to get network.
-if [ ! -f "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/NetworkManager.service" ] && \
-   [ ! -f "$MOUNT_DIR/etc/systemd/system/NetworkManager.service" ]; then
-    mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
-    ln -sf /usr/lib/systemd/system/NetworkManager.service "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/NetworkManager.service" 2>/dev/null || true
-fi
+# Verify the installed system, not the live host or a hand-made symlink.
+enable_target_service networkmanager NetworkManager.service || stage_fail 24 "Could not verify NetworkManager in target."
 
 # Create user
 if [ "$USERNAME" != "root" ]; then
@@ -363,37 +344,14 @@ if [ "$USERNAME" != "root" ]; then
     " || warn "User creation failed."
 fi
 
-# Enable display manager if selected, and switch the default target to
-# graphical so the DM actually starts at boot (enabling the unit alone is
-# not enough - the default target stays multi-user.target otherwise).
+# A requested display manager must be enabled in the installed system.
 if [ -n "$DM_PACKAGE" ]; then
-    DM_OK=0
-    # Ensure the DM package is actually installed before enabling it.
-    if arch-chroot "$MOUNT_DIR" /bin/bash -c "pacman -Q $DM_PACKAGE >/dev/null 2>&1"; then
-        DM_OK=1
-    else
-        echo "DM package $DM_PACKAGE not installed; installing..."
-        arch-chroot "$MOUNT_DIR" /bin/bash -c "yes '' | pacman -S --noconfirm --needed --disable-download-timeout $DM_PACKAGE" && DM_OK=1 || true
-    fi
-    if [ "$DM_OK" -eq 1 ]; then
-        arch-chroot "$MOUNT_DIR" /bin/bash -c "
-            systemctl enable ${DM_PACKAGE}.service
-            systemctl set-default graphical.target
-        " || warn "DM enable failed."
-        # Verify the display-manager symlink and default target were written.
-        if [ -f "$MOUNT_DIR/etc/systemd/system/display-manager.service" ] && [ -f "$MOUNT_DIR/etc/systemd/system/default.target" ]; then
-            log "Display manager $DM_PACKAGE enabled; default target = graphical."
-        else
-            warn "DM verification failed - creating symlinks manually."
-            ln -sf "/usr/lib/systemd/system/${DM_PACKAGE}.service" "$MOUNT_DIR/etc/systemd/system/display-manager.service" 2>/dev/null || true
-            ln -sf /usr/lib/systemd/system/graphical.target "$MOUNT_DIR/etc/systemd/system/default.target" 2>/dev/null || true
-        fi
-    else
-        warn "Could not enable $DM_PACKAGE; system will boot to console."
-        ln -sf /usr/lib/systemd/system/multi-user.target "$MOUNT_DIR/etc/systemd/system/default.target" 2>/dev/null || true
-    fi
+    enable_target_service "$DM_PACKAGE" "$DM_PACKAGE.service" || stage_fail 24 "Could not verify $DM_PACKAGE in target."
+    systemctl --root="$MOUNT_DIR" set-default graphical.target || stage_fail 24 "Could not set graphical.target."
+    [ "$(systemctl --root="$MOUNT_DIR" get-default)" = graphical.target ] || stage_fail 24 "Target is not configured for graphical boot."
 fi
 
+bl_require tree "$MOUNT_DIR"
 # Generate fstab
 log "Generating fstab..."
 udevadm settle 2>/dev/null || true
@@ -440,50 +398,26 @@ if grep -q "mirror.rackspace.com" "$MOUNT_DIR/etc/pacman.d/mirrorlist" 2>/dev/nu
 fi
 
 log "Installing GRUB..."
-# Ensure mirrorlist and pacman.conf are set BEFORE chroot
-mkdir -p "$MOUNT_DIR/etc/pacman.d"
-printf 'Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\nServer = https://mirrors.edge.kernel.org/archlinux/$repo/os/$arch\nServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > "$MOUNT_DIR/etc/pacman.d/mirrorlist"
-grep -q "^\\[core\\]" "$MOUNT_DIR/etc/pacman.conf" || printf "\n[core]\nInclude = /etc/pacman.d/mirrorlist\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n" >> "$MOUNT_DIR/etc/pacman.conf"
+bl_require tree "$MOUNT_DIR"
+bl_require filesystem "$ROOT_PATH" "$BOOT_PART" "$EFI_PART"
+verify_efi_mount
+verify_boot_mount || stage_fail 23 "Unexpected or missing mount at target /boot."
+recover_boot_artifact /boot/vmlinuz-linux linux || stage_fail 23 "Kernel missing after package repair."
+recover_boot_artifact /usr/lib/grub/x86_64-efi/modinfo.sh grub || stage_fail 23 "GRUB EFI platform files missing after package repair."
 
-# Export DM_PACKAGE so the chroot can see it (single-quoted heredoc doesn't expand outer vars)
-export DM_PACKAGE
+target_timed 15m mkinitcpio -P || stage_fail 23 "mkinitcpio failed or timed out."
+[ -s "$MOUNT_DIR/boot/initramfs-linux.img" ] || stage_fail 23 "Kernel initramfs missing after mkinitcpio."
+install_efi_loader || stage_fail 23 "GRUB EFI loader installation did not verify."
 
-arch-chroot "$MOUNT_DIR" /bin/bash -c '
-    pacman-key --init
-    pacman-key --populate archlinux
-    pacman -Sy --noconfirm
-    # Install lvm2, btrfs-progs, mkinitcpio, linux-firmware BEFORE mkinitcpio (needed for lvm2 hook and microcode)
-    pacman -S --noconfirm --needed lvm2 btrfs-progs mkinitcpio linux-firmware || exit 1
-    pacman -S --noconfirm grub efibootmgr || exit 1
-    [ -r /boot/vmlinuz-linux ] || { echo "Kernel not readable, reinstalling..."; pacman -S --noconfirm --overwrite \* linux linux-firmware || exit 1; }
-    [ -r /boot/vmlinuz-linux ] || { echo "CRITICAL: kernel missing or unreadable."; exit 1; }
-    sed -i "s/^MODULES=.*/MODULES=(btrfs)/" /etc/mkinitcpio.conf
-    sed -i "s/^HOOKS=.*/HOOKS=(base udev autodetect modconf block lvm2 filesystems keyboard)/" /etc/mkinitcpio.conf
-    mkinitcpio -P || exit 1
-    pacman -Q grub >/dev/null 2>&1 || { echo "CRITICAL: grub package not installed."; exit 1; }
-    grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=BlackArch --removable --recheck || exit 1
+target_timed 5m /bin/bash -ec '
     sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"rd.lvm.vg=black_pool rd.lvm.lv=black_pool/black_pool rd.lvm.lv=black_pool/blacklogic\"|" /etc/default/grub
     grep -q "^GRUB_CMDLINE_LINUX=" /etc/default/grub || echo "GRUB_CMDLINE_LINUX=\"rd.lvm.vg=black_pool rd.lvm.lv=black_pool/black_pool rd.lvm.lv=black_pool/blacklogic\"" >> /etc/default/grub
-    grub-mkconfig -o /boot/grub/grub.cfg || exit 1
-    # Put BlackArch first in UEFI boot order
-    BA=$(efibootmgr 2>/dev/null | grep -i blackarch | head -1 | grep -o "Boot[0-9A-Fa-f]*" | head -1 | sed "s/Boot//")
-    ORDER=$(efibootmgr 2>/dev/null | sed -n "s/BootOrder: //p" | tr "," "\n" | grep -v "^$BA$" | paste -sd, -)
-    if [ -n "$BA" ]; then efibootmgr -o "$BA${ORDER:+,$ORDER}" 2>/dev/null || true; fi
-    echo "root:blackarch" | chpasswd
-' || { echo "GRUB install failed."; exit 1; }
-
-if [ ! -f "$MOUNT_DIR/boot/efi/EFI/BlackArch/grubx64.efi" ] && [ ! -f "$MOUNT_DIR/boot/efi/EFI/BOOT/BOOTX64.EFI" ]; then
-    echo "CRITICAL: grubx64.efi missing on EFI partition."
-    exit 1
-fi
-log "grubx64.efi verified."
-
-if [ -f "$MOUNT_DIR/boot/efi/EFI/BlackArch/grubx64.efi" ]; then
-    mkdir -p "$MOUNT_DIR/boot/efi/EFI/BOOT"
-    cp "$MOUNT_DIR/boot/efi/EFI/BlackArch/grubx64.efi" "$MOUNT_DIR/boot/efi/EFI/BOOT/BOOTX64.EFI"
-    [ -f "$MOUNT_DIR/boot/efi/EFI/BOOT/BOOTX64.EFI" ] || { echo "CRITICAL: BOOTX64.EFI copy failed."; exit 1; }
-    log "BOOTX64.EFI verified."
-fi
+    grub-mkconfig -o /boot/grub/grub.cfg
+    grub-script-check /boot/grub/grub.cfg
+' || stage_fail 23 "GRUB configuration generation or syntax validation failed."
+[ -s "$MOUNT_DIR/boot/grub/grub.cfg" ] || stage_fail 23 "Generated grub.cfg is missing."
+log "GRUB configuration and removable EFI loader verified."
+arch-chroot "$MOUNT_DIR" /bin/bash -o pipefail -c 'echo "root:blackarch" | chpasswd' || stage_fail 24 "Root account setup failed."
 
 # Setup snapper for Btrfs snapshots
 arch-chroot "$MOUNT_DIR" /bin/bash -c '

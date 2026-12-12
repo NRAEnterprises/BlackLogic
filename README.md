@@ -75,7 +75,7 @@ bash black_build.sh
 bash /path/to/blacklogic.sh
 ```
 
-This will run the install stages in sequence and automatically invoke recovery helpers if a stage fails.
+This runs the install stages in sequence. A format failure stops the pipeline rather than invoking the destructive drive fixer; inspect `/var/log/blacklogic-format.log` before retrying. Choosing `none` at drive selection cancels the pipeline. For a bootstrap transport failure, the orchestrator checks the actual bootstrap URL, tries one restart of an active network service if needed, and retries the bootstrap only if the URL responds. Stage 3 attempts only the scoped remedies below; an unresolved failure does not restart the installer or reach reboot. Logs are diagnostic output, not a source of drive selections or recovery decisions.
 
 ## Manual/advanced usage
 
@@ -88,7 +88,7 @@ bash black_build.sh
 The helper scripts can also be used individually when debugging or recovering from install failures:
 
 ```bash
-bash blacklogic-fix-drives.sh
+bash blacklogic-fix-drives.sh --wipe-signatures /dev/WHOLE_DISK
 bash blacklogic-fix-mount.sh
 bash blacklogic-fix-network.sh
 ```
@@ -108,8 +108,8 @@ Because the scripts write and modify partition tables, LVM metadata, and boot co
 
 ## New features
 
-- **Pool agent**: The `blacklogic-pool-agent.sh` runs as a systemd timer (installed automatically) to monitor thin-pool usage and dynamically expand storage from unpartitioned drive space or new drives.
-- **Tool auto-install**: All scripts source `blacklogic-ensure-tools.sh` which automatically installs missing dependencies via network (pacman/apt/dnf/yum) with USB device fallback.
+- **Pool agent**: Monitors the BlackLogic thin pool and only grows it using free extents already in the verified volume group. It does not partition disks or automatically add new drives.
+- **Tool auto-install**: All scripts source `blacklogic-ensure-tools.sh` which automatically installs missing dependencies via network (pacman/apt/dnf/yum). If offline, install dependencies yourself from trusted media; BlackLogic does not mount arbitrary USB disks.
 - **Aggressive environment lockdown**: Stage 1 kills desktop environments, display managers, and locks the session for uninterrupted installation.
 - **Location-independent**: The orchestrator resolves sibling scripts relative to its own path.
 - **Keep-awake lock**: `blacklogic-keep-awake.sh` disables sleep, suspend, hibernate, screen blanking, and auto-dim for the duration of the process.
@@ -119,6 +119,7 @@ Because the scripts write and modify partition tables, LVM metadata, and boot co
 
 - Arch Linux live environment or equivalent bootable installer system
 - root privileges
+- Python 3 and util-linux available in the live environment before running the installer
 - compatible UEFI system
 - target disks identified in advance
 - understanding that the scripts will erase and recreate partitions and LVM structures
@@ -126,6 +127,30 @@ Because the scripts write and modify partition tables, LVM metadata, and boot co
 ## Disclaimer
 
 Use this project at your own risk. These scripts are intentionally aggressive with disk operations. Always back up important data before running them.
+
+## Current-boot storage protection
+
+`blacklogic.sh` makes a fresh block inventory before starting the stages. The same read-only guard runs when storage stages and manual helpers are invoked directly. It traces the running root, separate boot and core system mounts, and mounted Arch live media through partitions, loop-backed overlay layers, device-mapper/RAID dependencies, and Btrfs membership. An unprovable boot device stops the run; an Arch ISO copied to RAM with its source no longer mounted is not a supported destructive-install environment.
+
+Storage stages recheck physical target ancestry, VG members, and target mounts before write phases. Devices added or replaced after discovery are not used in that run. Raw formatting also excludes mounted devices, active swap, devices with holders, and existing LVM PV signatures. No drives are selected by default. Select disk numbers (or explicitly type `all`), review the proposed erasure, and type `ERASE` to proceed. An unmounted data disk can still be eligible. Every selected disk must pass the capacity preflight before any selected disk is written, including space for the fixed 64 GiB initial pool, planned boot/recovery/swap partitions and GPT reserve. For HDD-only selections, the first selected disk receives the boot and EFI partitions. If a later operation fails, the run stops and warns that prior changes cannot be rolled back automatically. Do not hotplug disks during any destructive operation.
+
+The manual drive fixer accepts only explicit whole-disk arguments and validates the complete set before clearing signatures; it never removes a VG. Installation handoff lives in a private `/run` directory for that invocation, not in logs or previous runs’ state files.
+
+## Installer recovery
+
+| Current-run evidence | Action and success check |
+| --- | --- |
+| Package download timed out or reported a network transport error | Check the Arch repository endpoint and restore an active live-network service if necessary; allow one download retry per run after the probe passes. |
+| A package file download returned HTTP 404 | Allow one refresh and full upgrade including the requested targets (`pacman -Syu`), not a refresh-only followed by a partial upgrade. |
+| Required package/group missing after installation | Install the exact missing target and verify the package or all group members. |
+| NetworkManager or selected display manager unit is missing | Reinstall the exact owning package once; require the unit file and verify enablement in the target. |
+| Boot kernel or GRUB EFI platform files missing | Verify target boot mounts; reinstall `linux` or `grub` once and check the artifact. Generate and verify the initramfs before installing GRUB. |
+| GRUB returns success without the removable EFI binary | Verify the EFI mount again, try the named EFI loader without touching NVRAM, and compare the copied removable binary with its source. Check the generated GRUB configuration with `grub-script-check`. |
+| Trust/signature checks, transaction locks, dependency conflicts, permission errors, full storage, wrong mounts, failed GRUB commands without a verified remedy, or unknown errors | Stop with the diagnostic. Do not disable signature checking, delete locks, replay a possibly interrupted write, or format storage. |
+
+## Local checks
+
+Run `python3 -m unittest discover -s tests -v` for non-destructive mocked regression tests, including entry-point fallback tests with inert child scripts. Use an Arch live UEFI VM with disposable disks to verify the real installation and boot paths.
 
 ## License
 

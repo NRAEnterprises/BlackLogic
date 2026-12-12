@@ -7,18 +7,30 @@ done
 [ -z "$SCRIPT_DIR" ] && SCRIPT_DIR="$(pwd)"
 [ -f "$SCRIPT_DIR/blacklogic-ensure-tools.sh" ] && . "$SCRIPT_DIR/blacklogic-ensure-tools.sh"
 require_root
+source "$SCRIPT_DIR/blacklogic-storage.sh" || exit 20
+bl_storage_init
 ensure_tools parted wipefs pvcreate vgcreate vgextend lvcreate lvextend mkfs.fat mkfs.btrfs partprobe blkid lsblk jq blockdev udevadm smartctl mdadm fuser pkill systemctl modprobe swapon mkswap lvs vgs pvs mount umount findmnt wget tar zstd 2>/dev/null || true
 
 VG_NAME="black_pool"
 POOL_NAME="black_pool"
 NEW_SIZE="64GiB"
 CHUNK_SIZE="1G"
-STATE_FILE="/tmp/blacklogic-state"
+STATE_FILE=$(bl_state_path) || exit 20
+if [ -z "$STATE_FILE" ]; then
+    bl_prepare_run
+    OWN_RUN_DIR=1
+    STATE_FILE=$(bl_state_path) || exit 20
+fi
 LOG_FILE="/var/log/blacklogic-format.log"
-PROGRESS_FILE="/tmp/blacklogic-progress"
+PROGRESS_FILE="$BLACKLOGIC_RUN_DIR/progress"
 STARTING_POOL_GIB="64"
-LOCK_FILE="/tmp/blacklogic-format.lock"
+LOCK_FILE="/run/lock/blacklogic-format.lock"
 MAX_PART_WAIT="60"
+# Include room for GPT backup metadata and 4 GiB recovery LV + LVM overhead.
+SURGERY_END_MIB=5761
+NVME_SWAP_END_MIB=13953
+MIB_BYTES=1048576
+FORMAT_STARTED=0
 EFI_PART_SAVED=0
 FIRMWARE_DETECTED=0
 
@@ -27,6 +39,14 @@ mkdir -p /tmp
 warn() { echo "WARNING: $*" >&2; }
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
 fail() { echo "FATAL: $*" >&2; exit 1; }
+format_exit_notice() {
+    local status=$?
+    if [ "$status" -ne 0 ] && [ "$FORMAT_STARTED" -eq 1 ]; then
+        echo "WARNING: Formatting stopped after disk changes began; selected disks may be partially modified. No rollback was attempted." >&2
+    fi
+    if [ "${OWN_RUN_DIR:-0}" -eq 1 ]; then bl_cleanup_run; fi
+}
+trap format_exit_notice EXIT
 
 # Prevent concurrent execution
 exec 9>"$LOCK_FILE"
@@ -55,12 +75,8 @@ make_uuid() {
 
 clear_foreign_signatures() {
     local dev="$1"
-    mdadm --zero-superblock "$dev" 2>/dev/null || true
-    zpool labelclear -f "$dev" 2>/dev/null || true
-    dmraid -r -E "$dev" 2>/dev/null || true
-    wipefs -a "$dev" 2>/dev/null || true
-    dd if=/dev/zero of="$dev" bs=1M count=10 conv=fsync 2>/dev/null || true
-    dd if=/dev/zero of="$dev" bs=1M seek=$(($(blockdev --getsz "$dev" 2>/dev/null || echo 0) / 2048 - 10)) count=10 conv=fsync 2>/dev/null || true
+    bl_require idle "$dev"
+    wipefs --all -- "$dev" || fail "Cannot clear signatures on $dev."
 }
 
 wait_for_partition() {
@@ -146,16 +162,14 @@ detect_firmware() {
 
 # Interactive drive selection
 select_drives_to_format() {
+    local candidates
     local -a ALL_DRIVES=()
+    candidates=$(bl_storage candidates) || bl_storage_die 'could not enumerate eligible disks'
 
     # Gather all eligible drives
     while IFS= read -r DEV_NAME; do
         [ -z "$DEV_NAME" ] && continue
-        [[ "$DEV_NAME" == "$LIVE_DRIVE" ]] && continue
         local DEV="/dev/$DEV_NAME"
-        local SIZE=$(blockdev --getsize64 "$DEV" 2>/dev/null || echo 0)
-        [ "$SIZE" -lt 1000000000 ] && continue
-
         # Check if drive has data
         local HAS_DATA=0
         if blkid -s TYPE "$DEV" &>/dev/null || lsblk -n -o FSTYPE "$DEV" 2>/dev/null | grep -q .; then
@@ -167,166 +181,76 @@ select_drives_to_format() {
         fi
 
         local SIZE_HR=$(lsblk -bdno SIZE "$DEV" 2>/dev/null | numfmt --to=iec 2>/dev/null || echo "${SIZE}B")
-        local STATUS="empty"
+        local STATUS="no recognized signatures (not proof of empty)"
         [ "$HAS_DATA" -eq 1 ] && STATUS="has data"
         ALL_DRIVES+=("$DEV_NAME|$SIZE_HR|$STATUS")
-    done < <(lsblk -J -b -o NAME,TYPE 2>/dev/null | jq -r '.blockdevices[]? | select(.type=="disk") | select(.name|startswith("zram")|not) | select(.name|startswith("loop")|not) | .name')
+    done <<< "$candidates"
 
     if [ "${#ALL_DRIVES[@]}" -eq 0 ]; then
-        echo "No eligible drives found."
-        exit 0
+        fail "No eligible drives found."
     fi
 
-    # All drives selected by default
-    local -a SELECTED=("${ALL_DRIVES[@]}")
-
+    # A blank, invalid, or interrupted answer must never erase any disk.
+    local -a FINAL_SELECTED=() INPUT_SEL=()
+    local -A CHOSEN=()
+    local i=1 sel idx
     echo "=== Drive Selection ==="
-    echo "ALL drives are selected by default. Enter numbers to DESELECT (space-separated)."
-    echo "Press Enter to use ALL drives, or 'none' to skip all."
-    echo ""
-    local i=1
+    echo "No drives are selected. Enter numbers to SELECT, 'all' to select all, or 'none' to cancel."
     for entry in "${ALL_DRIVES[@]}"; do
         IFS='|' read -r DEV_NAME SIZE_HR STATUS <<< "$entry"
-        echo "  $i) /dev/$DEV_NAME ($SIZE_HR) - $STATUS [SELECTED]"
+        echo "  $i) /dev/$DEV_NAME ($SIZE_HR) - $STATUS"
         i=$((i + 1))
     done
-    echo ""
-    echo "Enter numbers to DESELECT (or press Enter for all):"
-    read -r -a INPUT_SEL < /dev/tty
-
-    # Process deselection
-    if [ "${#INPUT_SEL[@]}" -gt 0 ] && [ "${INPUT_SEL[0]}" != "none" ]; then
-        for sel in "${INPUT_SEL[@]}"; do
-            if [[ "$sel" =~ ^[0-9]+$ ]] && [ "$sel" -ge 1 ] && [ "$sel" -le "${#ALL_DRIVES[@]}" ]; then
-                local idx=$((sel - 1))
-                SELECTED[$idx]=""
-            fi
-        done
-    elif [ "${#INPUT_SEL[@]}" -gt 0 ] && [ "${INPUT_SEL[0]}" = "none" ]; then
-        SELECTED=()
-    fi
-
-    # Filter out deselected
-    local -a FINAL_SELECTED=()
-    for entry in "${SELECTED[@]}"; do
-        [ -n "$entry" ] && FINAL_SELECTED+=("$entry")
-    done
-
-    # If no drives selected, exit
-    if [ "${#FINAL_SELECTED[@]}" -eq 0 ]; then
+    read -r -t 300 -a INPUT_SEL < /dev/tty || { echo "Drive selection canceled."; exit 2; }
+    if [ "${#INPUT_SEL[@]}" -eq 0 ] || { [ "${#INPUT_SEL[@]}" -eq 1 ] && [ "${INPUT_SEL[0]}" = none ]; }; then
         echo "No drives selected for formatting."
-        exit 0
+        exit 2
+    fi
+    if [ "${#INPUT_SEL[@]}" -eq 1 ] && [ "${INPUT_SEL[0]}" = all ]; then
+        FINAL_SELECTED=("${ALL_DRIVES[@]}")
+    else
+        for sel in "${INPUT_SEL[@]}"; do
+            [[ "$sel" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "Invalid selection: $sel" >&2; exit 2; }
+            idx=$((10#$sel - 1))
+            [ "$idx" -lt "${#ALL_DRIVES[@]}" ] || { echo "Selection out of range: $sel" >&2; exit 2; }
+            [ -z "${CHOSEN[$idx]:-}" ] || { echo "Duplicate selection: $sel" >&2; exit 2; }
+            CHOSEN[$idx]=1
+            FINAL_SELECTED+=("${ALL_DRIVES[$idx]}")
+        done
     fi
 
     # Save selection
-    printf '%s\n' "${FINAL_SELECTED[@]}" > /tmp/blacklogic-selected-drives
+    printf '%s\n' "${FINAL_SELECTED[@]}" > "$BLACKLOGIC_RUN_DIR/selected"
 }
 
 echo "=== Stage 2: Drive Formatting ==="
-[ -f "$STATE_FILE" ] && . "$STATE_FILE"
-
-LIVE_PART=$(findmnt -n -o SOURCE / 2>/dev/null | sed 's/\[.*//' || true)
-LIVE_DRIVE=""
-if [ -n "${LIVE_PART:-}" ]; then
-    # If it's an LVM LV, trace to physical disk
-    if [[ "$LIVE_PART" == /dev/mapper/* ]] || [[ "$LIVE_PART" == /dev/*vg* ]] || [[ "$LIVE_PART" == /dev/*vg-* ]]; then
-        # Get PVs backing this LV
-        LIVE_DRIVE=$(lsblk -no PKNAME "$LIVE_PART" 2>/dev/null | head -n1 || true)
-        if [ -z "${LIVE_DRIVE:-}" ]; then
-            # Try lvs to find PV
-            LV_NAME=$(basename "$LIVE_PART")
-            VG_NAME_LV=$(lvs --noheadings -o vg_name "$LIVE_PART" 2>/dev/null | tr -d ' ' || true)
-            if [ -n "$VG_NAME_LV" ]; then
-                LIVE_DRIVE=$(pvs --noheadings -o pv_name -S "vg_name=$VG_NAME_LV" 2>/dev/null | head -n1 | sed 's|/dev/||;s/[0-9]*$//;s/p$//' || true)
-            fi
-        fi
-    else
-        LIVE_DRIVE=$(lsblk -no PKNAME "$LIVE_PART" 2>/dev/null | head -n1 || true)
-    fi
-    [ -n "${LIVE_DRIVE:-}" ] || LIVE_DRIVE=$(basename "$LIVE_PART" 2>/dev/null | sed 's/[0-9]*$//' || true)
-    [[ "$LIVE_DRIVE" == *p ]] && LIVE_DRIVE="${LIVE_DRIVE%p}"
-fi
-if [ -n "${LIVE_DRIVE:-}" ]; then
-    echo "Live OS: /dev/$LIVE_DRIVE (BLINDED)"
-else
-    echo "Live OS: unknown"
-fi
-
-# Detect firmware
-detect_firmware
-
 if vgs "$VG_NAME" &>/dev/null; then
-    vgchange -ay "$VG_NAME" &>/dev/null || true
-    sleep 1
-    ROOT_LV=$(lvs --noheadings -o lv_name "$VG_NAME" 2>/dev/null | grep -v "$POOL_NAME" | grep -v "\[" | head -n1 | tr -d ' ' || true)
+    bl_require_vg "$VG_NAME"
+    vgchange -ay "$VG_NAME" || fail "Could not activate $VG_NAME"
+fi
+if vgs black_surgery &>/dev/null; then
+    bl_require_vg black_surgery
+fi
 
-    if [ -n "${ROOT_LV:-}" ] && [ -b "/dev/$VG_NAME/$ROOT_LV" ]; then
-        echo "Existing pool found: /dev/$VG_NAME/$ROOT_LV"
-        echo "Scanning for unclaimed drives..."
-        NEED_FORMAT=0
-        while IFS= read -r DEV_NAME; do
-            [ -z "$DEV_NAME" ] && continue
-            [[ "$DEV_NAME" == "$LIVE_DRIVE" ]] && continue
-            DEV="/dev/$DEV_NAME"
-            lsblk -n -o MOUNTPOINT "$DEV" 2>/dev/null | grep -q "/" && continue
-
-            IN_VG=0
-            while IFS= read -r PV; do
-                [ -z "$PV" ] && continue
-                if [[ "$PV" == "$DEV"* ]]; then
-                    PV_VG=$(pvs --noheadings -o vg_name "$PV" 2>/dev/null | tr -d ' ' || true)
-                    [[ "${PV_VG:-}" == "$VG_NAME" ]] && IN_VG=1
-                fi
-            done < <(pvs --noheadings -o pv_name 2>/dev/null | tr -d ' ')
-
-            if [ "$IN_VG" -eq 0 ]; then
-                echo "Unclaimed drive detected: $DEV"
-                NEED_FORMAT=1
-            fi
-        done < <(lsblk -J -b -o NAME,TYPE 2>/dev/null | jq -r '.blockdevices[]? | select(.type=="disk") | select(.name|startswith("zram")|not) | select(.name|startswith("loop")|not) | .name')
-
-        if [ "$NEED_FORMAT" -eq 0 ] && blkid -s TYPE -o value "/dev/$VG_NAME/blacklogic" 2>/dev/null | grep -q btrfs; then
-            echo "Pool is COMPLETE. All physical drives are in $VG_NAME."
-            exit 0
-        fi
-        echo "Missing drives detected. Proceeding to format them."
-    else
-        echo "Pool exists but root LV is invalid. Purging metadata."
-        vgchange -an "$VG_NAME" 2>/dev/null || true
-        vgremove -f "$VG_NAME" 2>/dev/null || true
-    fi
+detect_firmware
+eligible=$(bl_storage candidates) || bl_storage_die 'could not enumerate eligible disks'
+if [ -z "$eligible" ] && [ -b "/dev/$VG_NAME/blacklogic" ]; then
+    bl_require filesystem "/dev/$VG_NAME/blacklogic"
+    echo "No unclaimed eligible disks; retaining the existing BlackLogic root."
+    exit 0
 fi
 
 # Select drives to format
 select_drives_to_format
 
+# Classify the whole current selection before planning any destructive operation.
 declare -a DRIVES=()
+HAS_BOOT_LAYOUT=0
 while IFS= read -r line; do
     [ -z "$line" ] && continue
     IFS='|' read -r DEV_NAME SIZE_HR STATUS <<< "$line"
     DEV="/dev/$DEV_NAME"
-
-    if is_drive_done "$DEV"; then
-        echo "$DEV already recorded as formatted. Skipping."
-        continue
-    fi
-
-    lsblk -n -o MOUNTPOINT "$DEV" 2>/dev/null | grep -q "/" && continue
-    SIZE=$(blockdev --getsize64 "$DEV" 2>/dev/null || echo 0)
-    [ "$SIZE" -lt 1000000000 ] && continue
-
-    disk_healthy "$DEV" || { echo "$DEV failed health check (non-fatal, continuing)."; }
-
-    IN_VG=0
-    while IFS= read -r PV; do
-        [ -z "$PV" ] && continue
-        if [[ "$PV" == "$DEV"* ]]; then
-            PV_VG=$(pvs --noheadings -o vg_name "$PV" 2>/dev/null | tr -d ' ' || true)
-            [[ "${PV_VG:-}" == "$VG_NAME" ]] && IN_VG=1
-        fi
-    done < <(pvs --noheadings -o pv_name 2>/dev/null | tr -d ' ')
-    [ "$IN_VG" -eq 1 ] && { echo "$DEV already in VG. Skipping."; continue; }
-
+    bl_require idle "$DEV"
     TRAN=$(lsblk -dno TRAN "$DEV" 2>/dev/null || echo "unknown")
     ROTA=$(lsblk -dno ROTA "$DEV" 2>/dev/null || echo "1")
     if [[ "$DEV_NAME" == nvme* ]]; then
@@ -336,129 +260,111 @@ while IFS= read -r line; do
     else
         CLASS=10
     fi
+    [ "$CLASS" -eq 10 ] || HAS_BOOT_LAYOUT=1
     DRIVES+=("$DEV|$CLASS")
-done < /tmp/blacklogic-selected-drives
+done < "$BLACKLOGIC_RUN_DIR/selected"
+[ "${#DRIVES[@]}" -gt 0 ] || fail "No drives selected."
 
-[ "${#DRIVES[@]}" -eq 0 ] && {
-    if blkid -s TYPE -o value "/dev/$VG_NAME/blacklogic" 2>/dev/null | grep -q btrfs; then
-        echo "No unclaimed drives to format."
-        exit 0
-    else
-        echo "Root LV invalid; recreating..."
-        lvchange -ay "$VG_NAME/blacklogic" 2>/dev/null || true
-        if lvs "$VG_NAME/blacklogic" &>/dev/null; then lvremove -f "$VG_NAME/blacklogic" 2>/dev/null || true; fi
-        if lvcreate -V "$NEW_SIZE" --thinpool "$POOL_NAME" -n "blacklogic" "$VG_NAME" 2>/dev/null; then
-            lvchange -ay "$VG_NAME/blacklogic"
-            if mkfs.btrfs -f "/dev/$VG_NAME/blacklogic"; then
-                mkdir -p /tmp/blacklogic-mnt
-                mount "/dev/$VG_NAME/blacklogic" /tmp/blacklogic-mnt && { btrfs subvolume create /tmp/blacklogic-mnt/@ 2>/dev/null || true; umount /tmp/blacklogic-mnt; }
-            fi
-        else
-            echo "Thin pool failed; purging VG to rebuild from scratch."
-            vgchange -an "$VG_NAME" 2>/dev/null || true
-            for pv in $(pvs --noheadings -o pv_name -S "vg_name=$VG_NAME" 2>/dev/null); do pvremove -ff -y "$pv" 2>/dev/null || true; done
-            vgremove -f "$VG_NAME" 2>/dev/null || true
-        fi
-        exit 0
-    fi
-}
+# HDD-only installs need the same boot/EFI/recovery layout as a non-NVMe SSD.
+if [ "$HAS_BOOT_LAYOUT" -eq 0 ]; then
+    IFS='|' read -r FIRST_DISK _ <<< "${DRIVES[0]}"
+    DRIVES[0]="$FIRST_DISK|50"
+fi
+
+# Validate every selected disk, including space for the GPT backup, before wipefs.
+for D in "${DRIVES[@]}"; do
+    IFS='|' read -r DEV CLASS <<< "$D"
+    bl_require idle "$DEV"
+    SIZE=$(blockdev --getsize64 "$DEV") || fail "Cannot determine size of $DEV."
+    [[ "$SIZE" =~ ^[0-9]+$ && "${#SIZE}" -le 18 ]] || fail "Invalid disk size for $DEV."
+    case "$CLASS" in
+        10) POOL_START_MIB=1 ;;
+        50) POOL_START_MIB=$SURGERY_END_MIB ;;
+        100) POOL_START_MIB=$NVME_SWAP_END_MIB ;;
+        *) fail "Unknown disk layout for $DEV." ;;
+    esac
+    MIN_BYTES=$(((POOL_START_MIB + STARTING_POOL_GIB * 1024 + 1) * MIB_BYTES))
+    [ "$SIZE" -ge "$MIN_BYTES" ] || fail "$DEV is too small for its layout: need at least $MIN_BYTES bytes including GPT reserve. No disks were modified."
+    disk_healthy "$DEV" || warn "$DEV failed health check."
+done
+
+printf 'The following disks will be erased:\n'
+for D in "${DRIVES[@]}"; do printf '  %s\n' "${D%%|*}"; done
+printf 'Type ERASE to confirm, or anything else to cancel: '
+read -r -t 300 CONFIRM < /dev/tty || { echo "Formatting canceled."; exit 2; }
+[ "$CONFIRM" = ERASE ] || { echo "Formatting canceled."; exit 2; }
 
 SUCCESS=0
 for D in "${DRIVES[@]}"; do
     IFS='|' read -r DEV CLASS <<< "$D"
     echo "Formatting unclaimed drive $DEV (class $CLASS)..."
 
-    # Unmount any stale mounts on this device
-    for mp in $(lsblk -n -o MOUNTPOINT "$DEV" 2>/dev/null); do
-        [ -n "$mp" ] && [ "$mp" != "/" ] && umount -l "$mp" 2>/dev/null || true
-    done
-    swapoff "$DEV" 2>/dev/null || true
-    for p in $(lsblk -n -o NAME "$DEV" 2>/dev/null); do
-        [ -n "$p" ] && swapoff "/dev/$p" 2>/dev/null || true
-    done
-
-    fuser -k -9 "$DEV" 2>/dev/null || true
-    for p in $(lsblk -n -o NAME "$DEV" 2>/dev/null); do fuser -k -9 "/dev/$p" 2>/dev/null || true; done
-    for vg in black_pool black_surgery surgery_vg; do
-        if vgs "$vg" &>/dev/null; then
-            for pv in $(pvs --noheadings -o pv_name -S "vg_name=$vg" 2>/dev/null); do
-                [ -z "$pv" ] && continue
-                if [[ "$pv" == "$DEV"* ]]; then
-                    vgchange -an "$vg" 2>/dev/null || true
-                    vgremove -f "$vg" 2>/dev/null || true
-                fi
-            done
-        fi
-    done
-    for p in $(lsblk -n -o NAME "$DEV" 2>/dev/null); do dmsetup remove "/dev/$p" 2>/dev/null || true; done
-    for vg in black_pool black_surgery surgery_vg; do
-        if vgs "$vg" &>/dev/null; then
-            for pv in $(pvs --noheadings -o pv_name -S "vg_name=$vg" 2>/dev/null); do
-                [ -z "$pv" ] && continue
-                [[ "$pv" == "$DEV"* ]] && { vgchange -an "$vg" 2>/dev/null || true; vgremove -f "$vg" 2>/dev/null || true; break; }
-            done
-        fi
-    done
-    pvremove -ff -y "$DEV" 2>/dev/null || true
-    for p in $(lsblk -n -o NAME "$DEV" 2>/dev/null); do pvremove -ff -y "/dev/$p" 2>/dev/null || true; done
+    # Refuse live ancestry and in-use devices rather than killing holders or removing VGs.
+    bl_require idle "$DEV"
+    FORMAT_STARTED=1
     clear_foreign_signatures "$DEV"
     sleep 1
-    partprobe "" 2>/dev/null || true
+    partprobe "$DEV" 2>/dev/null || true
     blockdev --rereadpt "$DEV" 2>/dev/null || true
 
     if ! parted -s "$DEV" unit MiB mklabel gpt 2>/dev/null; then
         echo "parted mklabel failed on $DEV; retrying after signature clear."
+        bl_require idle "$DEV"
         clear_foreign_signatures "$DEV"
         sleep 2
-        parted -s "$DEV" unit MiB mklabel gpt 2>/dev/null || { echo "parted mklabel failed on $DEV; skipping."; continue; }
+        parted -s "$DEV" unit MiB mklabel gpt 2>/dev/null || fail "parted mklabel failed on $DEV."
     fi
     sleep 1
 
     PS=""
-    [[ "$DEV" == *nvme* ]] && PS="p"
+    [[ "$DEV" =~ [0-9]$ ]] && PS="p"
 
     if [ "$CLASS" -eq 10 ]; then
-        parted -s "$DEV" unit MiB mkpart black_pool 1MiB "${STARTING_POOL_GIB}MiB" >/dev/null 2>&1 || { echo "Failed creating pool partition on $DEV"; continue; }
+        parted -s "$DEV" unit MiB mkpart black_pool 1MiB "$((1 + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { fail "Failed creating pool partition on $DEV."; }
         LVM_PART="${DEV}${PS}1"
     else
-        parted -s "$DEV" unit MiB mkpart black_boot 1MiB 1025MiB >/dev/null 2>&1 || { echo "Failed creating boot partition on $DEV"; continue; }
-        parted -s "$DEV" unit MiB mkpart black_EFI 1025MiB 1537MiB >/dev/null 2>&1 || { echo "Failed creating EFI partition on $DEV"; continue; }
-        parted -s "$DEV" set 2 esp on 2>/dev/null || true
-        parted -s "$DEV" unit MiB mkpart black_surgery 1537MiB 5121MiB >/dev/null 2>&1 || { echo "Failed creating surgery partition on $DEV"; continue; }
+        parted -s "$DEV" unit MiB mkpart black_boot 1MiB 1025MiB >/dev/null 2>&1 || { fail "Failed creating boot partition on $DEV."; }
+        parted -s "$DEV" unit MiB mkpart black_EFI 1025MiB 1537MiB >/dev/null 2>&1 || { fail "Failed creating EFI partition on $DEV."; }
+        parted -s "$DEV" set 2 esp on || fail "Cannot mark EFI partition on $DEV."
+        parted -s "$DEV" unit MiB mkpart black_surgery 1537MiB "${SURGERY_END_MIB}MiB" >/dev/null 2>&1 || { fail "Failed creating surgery partition on $DEV."; }
         HAS_SWAP=$(lsblk -n -o LABEL "$DEV" 2>/dev/null | grep -c "BLACK-SWAP" || true)
         if [ "$CLASS" -eq 100 ] && [ "$HAS_SWAP" -eq 0 ]; then
-            parted -s "$DEV" unit MiB mkpart black_swap 5121MiB 13313MiB >/dev/null 2>&1 || { echo "Failed creating swap partition on $DEV"; continue; }
-            mkswap -L "black_swap" "${DEV}${PS}4" >/dev/null 2>&1 || true
-            parted -s "$DEV" unit MiB mkpart black_pool 13313MiB "$((13313 + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { echo "Failed creating pool partition on $DEV"; continue; }
+            parted -s "$DEV" unit MiB mkpart black_swap "${SURGERY_END_MIB}MiB" "${NVME_SWAP_END_MIB}MiB" >/dev/null 2>&1 || { fail "Failed creating swap partition on $DEV."; }
+            wait_for_partition "${DEV}${PS}4" "$MAX_PART_WAIT" || fail "Swap partition missing on $DEV."
+            bl_require partition "${DEV}${PS}4"
+            mkswap -L "black_swap" "${DEV}${PS}4" || fail "Cannot format swap on $DEV."
+            parted -s "$DEV" unit MiB mkpart black_pool "${NVME_SWAP_END_MIB}MiB" "$((NVME_SWAP_END_MIB + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { fail "Failed creating pool partition on $DEV."; }
             LVM_PART="${DEV}${PS}5"
         else
-            parted -s "$DEV" unit MiB mkpart black_pool 5121MiB "$((5121 + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { echo "Failed creating pool partition on $DEV"; continue; }
+            parted -s "$DEV" unit MiB mkpart black_pool "${SURGERY_END_MIB}MiB" "$((SURGERY_END_MIB + STARTING_POOL_GIB * 1024))MiB" >/dev/null 2>&1 || { fail "Failed creating pool partition on $DEV."; }
             LVM_PART="${DEV}${PS}4"
         fi
+        for n in 1 2 3; do
+            wait_for_partition "${DEV}${PS}${n}" "$MAX_PART_WAIT" || fail "Missing partition on $DEV"
+        done
+        bl_require partition "${DEV}${PS}1" "${DEV}${PS}2" "${DEV}${PS}3"
         if ! mkfs.btrfs -L black_boot -f "${DEV}${PS}1" >/dev/null 2>&1; then
-            echo "Failed to format boot partition on $DEV"
-            continue
+            fail "Failed to format boot partition on $DEV."
         fi
         if ! mkfs.fat -F32 -n "BLACK-EFI" "${DEV}${PS}2" >/dev/null 2>&1; then
-            echo "Failed to format EFI partition on $DEV"
-            continue
+            fail "Failed to format EFI partition on $DEV."
         fi
         if ! pvcreate -ff -y "${DEV}${PS}3" 2>/dev/null; then
-            echo "Failed to create PV on surgery partition $DEV"
-            continue
+            fail "Failed to create recovery PV on $DEV."
         fi
         if vgs black_surgery &>/dev/null; then
-            vgextend black_surgery "${DEV}${PS}3" 2>/dev/null || true
+            bl_require_vg black_surgery
+            vgextend black_surgery "${DEV}${PS}3" || fail "Cannot extend recovery VG on $DEV."
         else
-            vgcreate black_surgery "${DEV}${PS}3" 2>/dev/null || true
+            vgcreate black_surgery "${DEV}${PS}3" || fail "Cannot create recovery VG on $DEV."
         fi
     fi
 
     if ! wait_for_partition "$LVM_PART" "$MAX_PART_WAIT"; then
-        echo "Partition node missing: $LVM_PART"
-        continue
+        fail "Partition node missing: $LVM_PART."
     fi
 
+    bl_require partition "$LVM_PART"
     SERIAL=$(lsblk -no SERIAL "$DEV" 2>/dev/null | head -n1 | tr -d ' ' || true)
     [ -z "$SERIAL" ] && SERIAL="$DEV_NAME"
     PV_UUID=$(make_uuid "${SERIAL}-${LVM_PART}")
@@ -470,7 +376,7 @@ for D in "${DRIVES[@]}"; do
         echo "pvcreate with UUID failed on $LVM_PART; retrying with random UUID."
         pvcreate -ff -y "$LVM_PART" 2>/dev/null && pv_ok=1
     fi
-    [ "$pv_ok" -eq 0 ] && { echo "pvcreate failed on $LVM_PART"; continue; }
+    [ "$pv_ok" -eq 0 ] && { fail "pvcreate failed on $LVM_PART."; }
 
     # Label PV as black_driveN (lowest unassigned number starting at 0)
     DRIVE_NUM=0
@@ -478,25 +384,26 @@ for D in "${DRIVES[@]}"; do
 ' | grep -qx "black_drive${DRIVE_NUM}"; do
         DRIVE_NUM=$((DRIVE_NUM + 1))
     done
-    pvchange --addtag "black_drive${DRIVE_NUM}" "$LVM_PART" 2>/dev/null || true
+    pvchange --addtag "black_drive${DRIVE_NUM}" "$LVM_PART" || fail "Cannot tag $LVM_PART."
 
-    pvresize "$LVM_PART" 2>/dev/null || true
+    pvresize "$LVM_PART" || fail "Cannot resize $LVM_PART."
 
     if vgs "$VG_NAME" &>/dev/null; then
-        vgs --noheadings -o pv_name "$VG_NAME" 2>/dev/null | grep -q "\[unknown\]" && vgreduce --removemissing --force "$VG_NAME" 2>/dev/null || true
-        vgextend "$VG_NAME" "$LVM_PART" 2>/dev/null || { echo "vgextend failed for $LVM_PART"; continue; }
+        bl_require_vg "$VG_NAME"
+        vgextend "$VG_NAME" "$LVM_PART" 2>/dev/null || { fail "vgextend failed for $LVM_PART."; }
     else
-        vgcreate "$VG_NAME" "$LVM_PART" 2>/dev/null || { echo "vgcreate failed for $LVM_PART"; continue; }
+        vgcreate "$VG_NAME" "$LVM_PART" 2>/dev/null || { fail "vgcreate failed for $LVM_PART."; }
     fi
     sleep 1
 
+    bl_require_vg "$VG_NAME"
     # Create the thin pool sized to fill the VG (leave room for metadata).
     # Only create once; on later drives grow it to consume newly added space.
     if ! lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
-        lvcreate --type thin-pool -l 95%VG -c "$CHUNK_SIZE" -n "$POOL_NAME" "$VG_NAME" 2>/dev/null || { echo "lvcreate thin-pool failed"; continue; }
+        lvcreate --type thin-pool -l 95%VG -c "$CHUNK_SIZE" -n "$POOL_NAME" "$VG_NAME" 2>/dev/null || { fail "lvcreate thin-pool failed on $DEV."; }
     else
         # Grow existing pool to absorb space from newly added PVs.
-        lvextend -l +100%FREE "$VG_NAME/$POOL_NAME" 2>/dev/null || true
+        lvextend -l +100%FREE "$VG_NAME/$POOL_NAME" || fail "Could not grow thin pool after adding $DEV."
     fi
 
     # Create the root LV only if missing or lacking a btrfs signature.
@@ -507,7 +414,7 @@ for D in "${DRIVES[@]}"; do
     fi
     if [ "$ROOT_OK" -eq 0 ]; then
         lvchange -ay "$VG_NAME/blacklogic" 2>/dev/null || true
-        if lvs "$VG_NAME/blacklogic" &>/dev/null; then lvremove -f "$VG_NAME/blacklogic" 2>/dev/null || true; fi
+        if lvs "$VG_NAME/blacklogic" &>/dev/null; then fail "Existing root is not verified as Btrfs; refusing to replace it."; fi
         # Size the root LV to fit inside the thin pool (90% of pool data size).
         POOL_GIB=$(lvs --noheadings -o lv_size --units g "$VG_NAME/$POOL_NAME" 2>/dev/null | tr -dc '0-9' || echo 0)
         ROOT_SIZE="$NEW_SIZE"
@@ -518,27 +425,32 @@ for D in "${DRIVES[@]}"; do
             if [ "${NEW_GIB:-0}" -gt "$ROOT_MAX" ]; then ROOT_SIZE="${ROOT_MAX}G"; fi
         fi
         if ! lvcreate -V "$ROOT_SIZE" --thinpool "$POOL_NAME" -n "blacklogic" "$VG_NAME" 2>/dev/null; then
-            echo "lvcreate root LV failed on $DEV"
-            continue
+            fail "lvcreate root LV failed on $DEV."
         fi
         lvchange -ay "$VG_NAME/blacklogic" 2>/dev/null || true
+        bl_require device "/dev/$VG_NAME/blacklogic"
         if ! mkfs.btrfs -f "/dev/$VG_NAME/blacklogic" >/dev/null 2>&1; then
-            echo "mkfs.btrfs failed on $DEV"
-            continue
+            fail "mkfs.btrfs failed on $DEV."
         fi
-        mkdir -p /tmp/blacklogic-mnt 2>/dev/null || true
-        if mount "/dev/$VG_NAME/blacklogic" /tmp/blacklogic-mnt 2>/dev/null; then
-            btrfs subvolume create /tmp/blacklogic-mnt/@ 2>/dev/null || true
-            umount /tmp/blacklogic-mnt 2>/dev/null || true
+        temp_mount="$BLACKLOGIC_RUN_DIR/root"
+        mkdir -p "$temp_mount"
+        bl_require tree "$temp_mount"
+        mount "/dev/$VG_NAME/blacklogic" "$temp_mount" || fail "Cannot mount the new root filesystem."
+        if ! btrfs subvolume create "$temp_mount/@"; then
+            umount "$temp_mount" || true
+            fail "Cannot create the root subvolume."
         fi
+        umount "$temp_mount" || fail "Cannot unmount the temporary root filesystem."
     fi
     # Create blacksurgery LV in black_surgery VG
     if vgs black_surgery &>/dev/null && ! lvs black_surgery/blacksurgery &>/dev/null; then
-        lvcreate -L 4G -n blacksurgery black_surgery 2>/dev/null || true
-        mkfs.btrfs -f "/dev/black_surgery/blacksurgery" >/dev/null 2>&1 || true
+        bl_require_vg black_surgery
+        lvcreate -L 4G -n blacksurgery black_surgery || fail "Cannot create the recovery volume."
+        bl_require device /dev/black_surgery/blacksurgery
+        mkfs.btrfs -f /dev/black_surgery/blacksurgery || fail "Cannot format the recovery volume."
     fi
     # Save boot and EFI partition paths for install stage (first drive with these partitions)
-    if [ "$CLASS" -ne 10 ] && [ -z "${EFI_PART_SAVED:-}" ]; then
+    if [ "$CLASS" -ne 10 ] && [ "$EFI_PART_SAVED" -eq 0 ]; then
         EFI_PART="${DEV}${PS}2"
         BOOT_PART="${DEV}${PS}1"
         echo "EFI_PART=$EFI_PART" >> "$STATE_FILE"
@@ -552,57 +464,5 @@ done
 
 [ "$SUCCESS" -eq 0 ] && { echo "No drives formatted."; exit 1; }
 
-# Reconciliation pass: ensure every selected drive's LVM partition is a member
-# of black_pool. A drive skipped mid-loop (e.g. a transient failure) would
-# otherwise leave its partition bare and unused.
-RECONCILED=0
-if [ -f /tmp/blacklogic-selected-drives ]; then
-    while IFS= read -r entry; do
-        [ -z "$entry" ] && continue
-        SEL_NAME="${entry%%|*}"
-        [ -z "$SEL_NAME" ] && continue
-        [[ "$SEL_NAME" == "$LIVE_DRIVE" ]] && continue
-        SEL_DEV="/dev/$SEL_NAME"
-        [ -b "$SEL_DEV" ] || continue
-
-        # Find the LVM partition on this disk: either an LVM2_member, or a
-        # partition labeled black_pool that was never initialized (bare).
-        LVM_P=""
-        BARE_P=""
-        for p in $(lsblk -ln -o NAME "$SEL_DEV" 2>/dev/null); do
-            [ -z "$p" ] && continue
-            if blkid -s TYPE -o value "/dev/$p" 2>/dev/null | grep -q LVM2_member; then
-                LVM_P="/dev/$p"
-                break
-            fi
-            if [ -z "$BARE_P" ] && blkid -s PARTLABEL -o value "/dev/$p" 2>/dev/null | grep -qx "black_pool"; then
-                BARE_P="/dev/$p"
-            fi
-        done
-        # Prefer an existing PV; otherwise initialize the bare labeled partition.
-        if [ -z "$LVM_P" ] && [ -n "$BARE_P" ]; then
-            echo "Reconciling: initializing bare partition $BARE_P as PV..."
-            pvcreate -ff -y "$BARE_P" 2>/dev/null && LVM_P="$BARE_P" || true
-        fi
-        [ -z "$LVM_P" ] && continue
-
-        # Already a member of black_pool?
-        PV_VG=$(pvs --noheadings -o vg_name "$LVM_P" 2>/dev/null | tr -d ' ' || true)
-        if [ "$PV_VG" = "$VG_NAME" ]; then
-            continue
-        fi
-
-        echo "Reconciling: adding $LVM_P to $VG_NAME..."
-        pvcreate -ff -y "$LVM_P" 2>/dev/null || true
-        vgextend "$VG_NAME" "$LVM_P" 2>/dev/null && RECONCILED=1 || true
-    done < /tmp/blacklogic-selected-drives
-fi
-
-# If we reconciled new PVs, grow the thin pool to use the added space.
-if [ "$RECONCILED" -eq 1 ] && lvs "$VG_NAME/$POOL_NAME" &>/dev/null; then
-    lvextend -l +100%FREE "$VG_NAME/$POOL_NAME" 2>/dev/null || true
-    echo "Thin pool grown after reconciliation."
-fi
-
-echo "Format complete. Most drive space left unpartitioned for agent-driven expansion."
+echo "Format complete. No unselected devices were enrolled by reconciliation."
 exit 0

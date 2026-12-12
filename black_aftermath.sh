@@ -5,6 +5,8 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 warn() { echo "[$(date +%H:%M:%S)] WARNING: $*" >&2; }
 fail() { echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
 
+# The host-side Stage 4 must validate the target mount tree before chrooting.
+[ "${BLACKLOGIC_AFTER_GUARD:-}" = 1 ] && systemd-detect-virt --chroot || fail "Run through guarded BlackLogic aftermath."
 # Ensure we're in chroot with pacman
 command -v pacman >/dev/null 2>&1 || fail "pacman not found; not in Arch chroot"
 

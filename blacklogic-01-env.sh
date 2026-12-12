@@ -48,9 +48,5 @@ xset s off 2>/dev/null || true
 xset -dpms 2>/dev/null || true
 sleep 0.5
 
-# --- Section 4: Write state ---
-echo "Writing state..."
-echo "HOST_INIT=$HOST_INIT" > /tmp/blacklogic-state
-echo "HOST_DM=$HOST_DM" >> /tmp/blacklogic-state
 echo "Stage 1 complete."
 exit 0

@@ -1,9 +1,7 @@
 #!/bin/bash
 # Shared dependency installer for BlackLogic
 # Usage: ensure_tools <cmd1> <cmd2> ...
-# Primary fallback: network install via pacman/apt/dnf/yum
-# Secondary fallback: USB device search for installable packages
-# Only fails if all methods are exhausted
+# Network installation via pacman/apt/dnf/yum; no automatic USB mounts.
 
 ensure_tools() {
     local missing=()
@@ -26,28 +24,8 @@ ensure_tools() {
         yum install -y "${missing[@]}" 2>/dev/null && return 0
     fi
 
-    # Secondary: USB device search
-    for usb in /dev/sd* /dev/sr*; do
-        [ -b "$usb" ] || continue
-        mkdir -p /tmp/usbtool 2>/dev/null
-        mount "$usb" /tmp/usbtool 2>/dev/null || continue
-        for pkg in /tmp/usbtool/*; do
-            [ -f "$pkg" ] || continue
-            case "$pkg" in
-                *.pkg.tar.zst|*.pkg.tar.xz)
-                    pacman -U --noconfirm "$pkg" 2>/dev/null && { umount /tmp/usbtool 2>/dev/null; return 0; }
-                    ;;
-                *.deb)
-                    dpkg -i "$pkg" 2>/dev/null && { umount /tmp/usbtool 2>/dev/null; return 0; }
-                    ;;
-                *.rpm)
-                    rpm -i "$pkg" 2>/dev/null && { umount /tmp/usbtool 2>/dev/null; return 0; }
-                    ;;
-            esac
-        done
-        umount /tmp/usbtool 2>/dev/null || true
-    done
-
+    # Never mount arbitrary disks to search for dependencies. Install missing
+    # tools manually from trusted media when the package repositories are unavailable.
     echo "FATAL: Could not install: ${missing[*]}" >&2
     return 1
 }
