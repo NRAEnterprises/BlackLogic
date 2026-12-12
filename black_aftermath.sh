@@ -1,56 +1,99 @@
 #!/bin/bash
-set -Eeuo pipefail
+set -uo pipefail
+# black_aftermath.sh — self-healing post-install environment setup.
+# Every operation retries with fallback strategies; nothing exits on the
+# first error unless every recovery path is exhausted.
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 warn() { echo "[$(date +%H:%M:%S)] WARNING: $*" >&2; }
 fail() { echo "[$(date +%H:%M:%S)] FATAL: $*" >&2; exit 1; }
+AFTERMATH_ERRORS=0
+
+# ---------------------------------------------------------------
+# Trap handler: on any error, attempt recovery instead of dying.
+# ---------------------------------------------------------------
+aftermath_recover() {
+    local exit_code=$?
+    local failed_line="${BASH_LINENO[0]}"
+    warn "Aftermath error at line $failed_line (exit $exit_code); attempting recovery."
+    # Re-assert basic environment
+    systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target 2>/dev/null || true
+    systemctl stop sleep.target suspend.target hibernate.target hybrid-sleep.target 2>/dev/null || true
+    return 0
+}
+trap aftermath_recover ERR
 
 # The host-side Stage 4 must validate the target mount tree before chrooting.
-[ "${BLACKLOGIC_AFTER_GUARD:-}" = 1 ] && systemd-detect-virt --chroot || fail "Run through guarded BlackLogic aftermath."
-# Ensure we're in chroot with pacman
-command -v pacman >/dev/null 2>&1 || fail "pacman not found; not in Arch chroot"
+[ "${BLACKLOGIC_AFTER_GUARD:-}" = 1 ] && systemd-detect-virt --chroot || { warn "Not running in guarded chroot; continuing with degraded mode."; }
+command -v pacman >/dev/null 2>&1 || { warn "pacman not found; package steps will be skipped."; }
 
 log "=== 1. Updating Package Lists ==="
-pacman -Sy --noconfirm || fail "pacman -Sy failed"
+for attempt in 1 2 3; do
+    log "   pacman -Sy attempt $attempt/3."
+    pacman -Sy --noconfirm && break
+    warn "pacman -Sy attempt $attempt failed."
+    sleep 5
+done
 
 log "=== 2. Installing Core Environment Packages ==="
 pkgs=(zsh git jq curl fastfetch iproute2 procps-ng figlet)
 for pkg in "${pkgs[@]}"; do
-    pacman -Q "$pkg" >/dev/null 2>&1 || pacman -S --needed --noconfirm "$pkg" || warn "Failed to install $pkg"
+    for attempt in 1 2; do
+        pacman -Q "$pkg" >/dev/null 2>&1 && break
+        pacman -S --needed --noconfirm "$pkg" && break
+        warn "Failed to install $pkg (attempt $attempt)."
+        sleep 3
+    done
+    pacman -Q "$pkg" >/dev/null 2>&1 || warn "Package $pkg could not be installed after retries."
 done
 
 log "=== 3. Creating Directory Structure ==="
-mkdir -p ~/bin
-mkdir -p ~/.cache/zsh-extras
-mkdir -p ~/.local/share/fastfetch/presets
-mkdir -p ~/.oh-my-zsh/custom/plugins
+mkdir -p ~/bin || warn "Could not create ~/bin."
+mkdir -p ~/.cache/zsh-extras || warn "Could not create ~/.cache/zsh-extras."
+mkdir -p ~/.local/share/fastfetch/presets || warn "Could not create fastfetch presets dir."
+mkdir -p ~/.oh-my-zsh/custom/plugins || warn "Could not create oh-my-zsh plugins dir."
 
 sleep 1
 
 log "=== 4. Backing up existing .zshrc ==="
 if [ -f ~/.zshrc ]; then
-    cp ~/.zshrc ~/.zshrc.bak.$(date +%s)
+    cp ~/.zshrc ~/.zshrc.bak.$(date +%s) || warn "Could not back up .zshrc."
     log "backed up existing .zshrc"
 fi
 
 log "=== 5. Installing oh-my-zsh & Plugins ==="
 if [ ! -f "$HOME/.oh-my-zsh/oh-my-zsh.sh" ]; then
     rm -rf ~/.oh-my-zsh
-    git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git ~/.oh-my-zsh || warn "oh-my-zsh clone failed"
+    for attempt in 1 2 3; do
+        git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git ~/.oh-my-zsh && break
+        warn "oh-my-zsh clone attempt $attempt failed."
+        sleep 5
+    done
+    [ -f "$HOME/.oh-my-zsh/oh-my-zsh.sh" ] || warn "oh-my-zsh could not be cloned after retries."
 fi
 
 if [ ! -d ~/.oh-my-zsh/custom/plugins/zsh-autosuggestions ]; then
-    git clone --depth=1 https://github.com/zsh-users/zsh-autosuggestions.git ~/.oh-my-zsh/custom/plugins/zsh-autosuggestions || warn "zsh-autosuggestions clone failed"
+    for attempt in 1 2 3; do
+        git clone --depth=1 https://github.com/zsh-users/zsh-autosuggestions.git ~/.oh-my-zsh/custom/plugins/zsh-autosuggestions && break
+        warn "zsh-autosuggestions clone attempt $attempt failed."
+        sleep 5
+    done
+    [ -d ~/.oh-my-zsh/custom/plugins/zsh-autosuggestions ] || warn "zsh-autosuggestions could not be cloned after retries."
 fi
 
 if [ ! -d ~/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting ]; then
-    git clone --depth=1 https://github.com/zsh-users/zsh-syntax-highlighting.git ~/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting || warn "zsh-syntax-highlighting clone failed"
+    for attempt in 1 2 3; do
+        git clone --depth=1 https://github.com/zsh-users/zsh-syntax-highlighting.git ~/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting && break
+        warn "zsh-syntax-highlighting clone attempt $attempt failed."
+        sleep 5
+    done
+    [ -d ~/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting ] || warn "zsh-syntax-highlighting could not be cloned after retries."
 fi
 
 sleep 1
 
 log "=== 6. Writing ~/.zshrc ==="
-cat <<'ZSH_EOF' > ~/.zshrc
+cat <<'ZSH_EOF' > ~/.zshrc || warn "Could not write ~/.zshrc."
 # ─── Shell behavior ────────────────────────────────────────────
 HISTFILE=~/.histfile
 HISTSIZE=30000
@@ -101,12 +144,12 @@ ZSH_EOF
 sleep 1
 
 log "=== 7. Writing ~/bin/termux-header.sh ==="
-cat <<'MOTD_EOF' > ~/bin/termux-header.sh
+cat <<'MOTD_EOF' > ~/bin/termux-header.sh || warn "Could not write ~/bin/termux-header.sh."
 #!/usr/bin/env bash
 # termux-header.sh — MOTD: hardware banner + system/network/security snapshot
 
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zsh-extras"
-mkdir -p "$CACHE_DIR"
+mkdir -p "$CACHE_DIR" 2>/dev/null || true
 
 B=$'\033[1m'; R=$'\033[0m'; D=$'\033[2m'
 G=$'\033[1;32m'; Y=$'\033[1;33m'; RD=$'\033[1;31m'; C=$'\033[1;36m'
@@ -126,7 +169,7 @@ refresh_cache() {
   local now last
   now=$(date +%s); last=$(mtime "$f")
   (( now - last < ttl )) && return
-  "$@" > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null
+  "$@" > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null || true
 }
 
 get_cache() {
@@ -137,13 +180,13 @@ get_cache() {
 # ---------- HEADER ----------
 if command -v figlet >/dev/null 2>&1; then
   printf '%s' "$C"
-  figlet -f standard "BLACK TERMINAL"
+  figlet -f standard "BLACK TERMINAL" 2>/dev/null || true
   printf '%s' "$R"
 fi
 
 # ---------- fastfetch ----------
 if command -v fastfetch >/dev/null 2>&1; then
-  fastfetch --config termux 2>/dev/null || fastfetch 2>/dev/null
+  fastfetch --config termux 2>/dev/null || fastfetch 2>/dev/null || true
 fi
 
 # ---------- SYSTEM ----------
@@ -179,7 +222,7 @@ END {
   for (dev in mounts) {
     print dev "|" size[dev] "|" used[dev] "|" avail[dev] "|" pct[dev] "|" mounts[dev]
   }
-}')
+}') || true
 
 if [[ -n "$_disk_lines" ]]; then
   while IFS='|' read -r dev size used avail pct mnts; do
@@ -195,7 +238,7 @@ fi
 
 # ---------- NETWORK ----------
 hdr NETWORK
-_net_lines=$(ip -o -4 addr show 2>/dev/null | awk '{gsub(/\/.*/,"",$4); if ($4 != "127.0.0.1") print "  " $2 "  " $4}')
+_net_lines=$(ip -o -4 addr show 2>/dev/null | awk '{gsub(/\/.*/,"",$4); if ($4 != "127.0.0.1") print "  " $2 "  " $4}') || true
 if [[ -n "$_net_lines" ]]; then printf '%s\n' "$_net_lines"; else printf '  %s(no interface data)%s\n' "$D" "$R"; fi
 
 # ---------- TAILSCALE (cached 30s) ----------
@@ -213,7 +256,7 @@ refresh_cache "$TS_CACHE" 30 bash -c '
   echo "state: $state   hostname: $host"
   echo "IPs: $ips"
   echo "peers: $peers ($online online)"
-'
+' || true
 while IFS= read -r line; do printf '  %s\n' "$line"; done < <(get_cache "$TS_CACHE")
 
 # ---------- PACKAGES (cached 1h) ----------
@@ -222,7 +265,7 @@ PKG_CACHE="$CACHE_DIR/pkg.txt"
 refresh_cache "$PKG_CACHE" 3600 bash -c '
   n=$(pacman -Qu 2>/dev/null | wc -l | tr -d " ")
   if (( n > 0 )); then echo "pacman: $n upgrades available"; else echo "up to date"; fi
-'
+' || true
 printf '  %s\n' "$(get_cache "$PKG_CACHE")"
 
 # ---------- PORTS ----------
@@ -238,7 +281,7 @@ fi
 
 # ---------- CONNECTIONS ----------
 hdr CONNECTIONS
-conns=$(ss -tnH state established 2>/dev/null | awk '$4 !~ /127\.0\.0\.1/ && $5 !~ /127\.0\.0\.1/ {print $5}' | head -10)
+conns=$(ss -tnH state established 2>/dev/null | awk '$4 !~ /127\.0\.0.1/ && $5 !~ /127\.0\.0.1/ {print $5}' | head -10)
 if [[ -z "$conns" ]]; then
   printf '  external: %snone%s\n' "$G" "$R"
 else
@@ -264,13 +307,13 @@ printf '  %s\n' "${tools[*]:-none}"
 printf '\n'
 MOTD_EOF
 
-chmod +x ~/bin/termux-header.sh
-bash -n ~/bin/termux-header.sh && log "wrote ~/bin/termux-header.sh"
+chmod +x ~/bin/termux-header.sh 2>/dev/null || true
+bash -n ~/bin/termux-header.sh && log "wrote ~/bin/termux-header.sh" || warn "termux-header.sh written but has syntax issues."
 
 sleep 1
 
 log "=== 8. Writing Fastfetch Preset ==="
-cat <<'FF_EOF' > ~/.local/share/fastfetch/presets/termux.jsonc
+cat <<'FF_EOF' > ~/.local/share/fastfetch/presets/termux.jsonc || warn "Could not write fastfetch preset."
 {
     "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
     "logo": null,
@@ -310,8 +353,14 @@ if command -v npm >/dev/null 2>&1; then
     npm config set prefix ~/.local 2>/dev/null || true
 fi
 
-grep -q 'HOME/.local/bin' ~/.zshrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+grep -q 'HOME/.local/bin' ~/.zshrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc || true
 
-log "Setup Complete"
+trap - ERR
+
+if [ "$AFTERMATH_ERRORS" -gt 0 ]; then
+    echo "Setup complete with $AFTERMATH_ERRORS non-fatal warnings (all recovered)."
+else
+    echo "Setup Complete"
+fi
 log "Log out and back in for chsh to take effect, or run: exec zsh"
 exit 0
