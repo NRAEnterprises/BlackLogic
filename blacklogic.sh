@@ -25,52 +25,39 @@ mkdir -p "$(dirname "$LOG_FILE")"; touch "$LOG_FILE"
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG_FILE"; }
 
 # ---------------------------------------------------------------
-# Recovery strategy registry — each strategy is a different fix path.
-# The orchestrator cycles through these, trying something different
-# each time instead of repeating the same failed attempt.
+# Failure recording / learning.
+# Every primary failure and every recovery attempt is appended as
+# one JSON object per line to FAILURE_LOG:
+#   {"ts":...,"stage":...,"attempt":N,"exit":N,"signature":"...",
+#    "strategy":"...","strategy_exit":N,"outcome":"...","error":"..."}
+# run_stage uses this run's tried-set to skip strategies that have
+# already failed for the stage; the log on disk persists across
+# runs for inspection (and is the first thing to upload when stuck).
 # ---------------------------------------------------------------
-RECOVERY_STRATEGIES=(
-    recover_env_keep_awake
-    recover_env_sleep_mask
-    recover_env_usb_power
-    recover_env_screen_blank
-    recover_format_udev_settle
-    recover_format_partprobe
-    recover_format_wipefs_retry
-    recover_format_vg_reactivate
-    recover_format_disk_rescan
-    recover_pool_vg_activate
-    recover_pool_rescan
-    recover_install_mount_repair
-    recover_install_vg_activate
-    recover_install_udev_settle
-    recover_install_network_restart_nm
-    recover_install_network_restart_dhcpcd
-    recover_install_network_restart_systemd
-    recover_install_network_probe
-    recover_install_pkg_refresh
-    recover_install_pkg_repair_critical
-    recover_install_chroot_rebind
-    recover_aftermath_individual_steps
-    recover_aftermath_pacman_sync
-    recover_aftermath_keep_awake_release
-)
-
-STRATEGY_INDEX=0
-MAX_STRATEGY_CYCLES=3   # cycle through the full strategy list up to 3 times (~50+ attempts)
+FAILURE_LOG="/var/log/blacklogic-failures.log"
+touch "$FAILURE_LOG" 2>/dev/null || FAILURE_LOG=/tmp/blacklogic-failures.log
+MAX_STAGE_ATTEMPTS=50   # hard safety cap per stage; see run_stage
 LAST_STAGE_STATUS=0
 
-next_strategy() {
-    local name="$1"
-    if [ "$STRATEGY_INDEX" -ge "${#RECOVERY_STRATEGIES[@]}" ]; then
-        STRATEGY_INDEX=0
-        log "   All recovery strategies exhausted for $name; cycling again."
-    fi
-    local strat="${RECOVERY_STRATEGIES[$STRATEGY_INDEX]}"
-    STRATEGY_INDEX=$((STRATEGY_INDEX + 1))
-    log "   Recovery strategy: $strat (for $name)"
-    $strat 2>&1 | tee -a "$LOG_FILE" || true
-    sleep 2
+json_escape() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/ }
+    s=${s//$'\t'/ }
+    s=${s//$'\r'/ }
+    printf '%s' "$s"
+}
+
+record_failure() {
+    # record_failure stage attempt exit_code signature strategy strategy_exit outcome error
+    local stage="$1" attempt="$2" code="$3" sig="$4" strat="$5" sexit="$6" outcome="$7" err="$8"
+    [ -z "$sexit" ] && sexit=0
+    printf '{"ts":"%s","stage":"%s","attempt":%s,"exit":%s,"signature":"%s","strategy":"%s","strategy_exit":%s,"outcome":"%s","error":"%s"}\n' \
+        "$(date -Iseconds 2>/dev/null || date +%FT%T%z)" \
+        "$(json_escape "$stage")" "$attempt" "$code" \
+        "$(json_escape "$sig")" "$(json_escape "$strat")" "$sexit" \
+        "$(json_escape "$outcome")" "$(json_escape "$err")" >> "$FAILURE_LOG" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------
@@ -114,12 +101,9 @@ recover_format_partprobe() {
     partprobe 2>/dev/null || true
     blockdev --rereadpt 2>/dev/null || true
 }
-recover_format_wipefs_retry() {
-    log "   [format] Retrying foreign signature clear."
-    for disk in $(lsblk -dno NAME 2>/dev/null | grep -E '^(sd|nvme|hd|vd)' | sed 's/^/dev\//'); do
-        [ -b "$disk" ] && wipefs --all -- "$disk" 2>/dev/null || true
-    done
-}
+# NOTE: there is deliberately no blanket wipefs recovery here. Signature
+# clearing happens only inside blacklogic-02-format.sh, guarded by the
+# storage guard, on user-selected disks only.
 recover_format_vg_reactivate() {
     log "   [format] Re-activating LVM volume groups."
     vgchange -ay black_pool 2>/dev/null || true
@@ -226,35 +210,97 @@ recover_aftermath_keep_awake_release() {
 }
 
 # ---------------------------------------------------------------
-# Stage runner: tries primary command, then cycles through MANY
-# recovery strategies (not just 3 retries of the same thing).
-# Returns 0 on success, 1 when every known strategy is exhausted.
+# Stage runner with learning.
+#   run_stage "Stage name" "primary command" strategy1 strategy2 ...
+#
+# Behavior:
+#   - Runs the primary command. On success, records outcome=success
+#     and returns 0.
+#   - On failure, records the failure (stage, attempt, exit code,
+#     error signature, last error lines) to FAILURE_LOG.
+#   - Picks the NEXT strategy for THIS stage that has not yet been
+#     tried in this run_stage call, runs it, records its outcome.
+#     A strategy that already failed for this stage is never retried
+#     unless the failure signature changed (a progress signal).
+#   - When every strategy for the stage has been tried and the
+#     failure signature is unchanged, stops: repeating the same
+#     approaches against the same failure does not help.
+#   - Exit 20 (storage-guard safety refusal) and exit 2 (user cancel)
+#     are terminal by design: recorded, then returned immediately.
+#     Auto-recovery never overrides the storage safety guard or a
+#     user cancellation.
+#   - Hard cap MAX_STAGE_ATTEMPTS guarantees termination.
+# Returns 0 on success, 1 on exhaustion. LAST_STAGE_STATUS holds the
+# final primary exit code.
 # ---------------------------------------------------------------
 run_stage() {
     local stage_name="$1"; shift
     local primary_cmd="$1"; shift
+    local -a strategies=("$@")
     local attempt=0
     local -a status
-    local cycle=0
+    local -A tried=()
+    local prev_sig=""
+    local sig="" excerpt="" strat="" sexit=0 tmp_out=""
 
     LAST_STAGE_STATUS=0
-    STRATEGY_INDEX=0
 
-    while [ "$cycle" -lt "$MAX_STRATEGY_CYCLES" ]; do
+    while [ "$attempt" -lt "$MAX_STAGE_ATTEMPTS" ]; do
         attempt=$((attempt + 1))
         log ">>> $stage_name (attempt $attempt)"
-        $primary_cmd 2>&1 | tee -a "$LOG_FILE"
+        tmp_out=$(mktemp 2>/dev/null) || tmp_out=/tmp/blacklogic-stage.out
+        $primary_cmd 2>&1 | tee "$tmp_out" | tee -a "$LOG_FILE"
         status=("${PIPESTATUS[@]}")
         LAST_STAGE_STATUS="${status[0]}"
-        [ "${status[0]}" -eq 0 ] && return 0
-        log "   Primary failed (exit ${status[0]}). Attempting recovery..."
-        next_strategy "$stage_name"
-        # After exhausting all strategies once, increment cycle
-        if [ "$STRATEGY_INDEX" -eq 0 ]; then
-            cycle=$((cycle + 1))
+        excerpt=$(grep -v '^[[:space:]]*$' "$tmp_out" 2>/dev/null | tail -n 3 | tr '\n' ' ' | cut -c1-300)
+        sig="$stage_name|${status[0]}|$(printf '%s' "$excerpt" | tail -c 120 | sed 's/[0-9]\+/N/g')"
+        rm -f "$tmp_out" 2>/dev/null || true
+
+        if [ "${status[0]}" -eq 0 ]; then
+            record_failure "$stage_name" "$attempt" 0 "$sig" "" 0 success "$excerpt"
+            return 0
         fi
+
+        record_failure "$stage_name" "$attempt" "${status[0]}" "$sig" "" "" failed "$excerpt"
+        log "   Primary failed (exit ${status[0]})."
+
+        # Terminal by design: storage-guard refusal (20) / user cancel (2).
+        if [ "${status[0]}" -eq 20 ] || [ "${status[0]}" -eq 2 ]; then
+            log "   Exit ${status[0]} is terminal (storage guard refusal / user cancel); not retrying."
+            return 1
+        fi
+
+        # Pick the next untried strategy for THIS stage.
+        strat=""
+        local s
+        for s in "${strategies[@]}"; do
+            [ -z "${tried[$s]:-}" ] && { strat="$s"; break; }
+        done
+
+        if [ -z "$strat" ]; then
+            # All strategies tried. Continue only if the failure mode
+            # changed since the previous pass (real progress signal).
+            if [ -n "$prev_sig" ] && [ "$sig" != "$prev_sig" ]; then
+                log "   All strategies tried, but failure mode changed; resetting strategy set."
+                tried=()
+                prev_sig="$sig"
+                continue
+            fi
+            log "   $stage_name: all ${#strategies[@]} recovery strategies exhausted against the same failure (signature unchanged). Giving up after $attempt attempts."
+            record_failure "$stage_name" "$attempt" "${status[0]}" "$sig" "" "" exhausted "$excerpt"
+            return 1
+        fi
+        prev_sig="$sig"
+        tried["$strat"]=1
+        log "   Trying recovery strategy: $strat"
+        $strat 2>&1 | tee -a "$LOG_FILE"
+        sexit="${PIPESTATUS[0]}"
+        record_failure "$stage_name" "$attempt" "${status[0]}" "$sig" "$strat" "$sexit" recovery_attempted "$excerpt"
+        sleep 2
     done
-    log "   $stage_name exhausted all recovery strategies ($attempt attempts)."
+
+    log "   $stage_name hit the hard attempt cap ($MAX_STAGE_ATTEMPTS). Giving up."
+    record_failure "$stage_name" "$attempt" "$LAST_STAGE_STATUS" "$sig" "" "" exhausted "$excerpt"
     return 1
 }
 
@@ -270,12 +316,15 @@ bash "$SCRIPT_DIR/blacklogic-keep-awake.sh" 2>&1 | tee -a "$LOG_FILE" || true
 # ----- Stage 1: Environment -----
 log ">>> Stage 1: Environment"
 run_stage "Stage 1: Environment" \
-    "bash $SCRIPT_DIR/blacklogic-01-env.sh" || { log "FATAL: Environment failed after all recovery strategies."; exit 1; }
+    "bash $SCRIPT_DIR/blacklogic-01-env.sh" \
+    recover_env_keep_awake recover_env_sleep_mask recover_env_usb_power recover_env_screen_blank \
+    || { log "FATAL: Environment failed after all recovery strategies."; exit 1; }
 
 # ----- Stage 2: Format -----
 log ">>> Stage 2: Format"
 run_stage "Stage 2: Format" \
-    "bash $SCRIPT_DIR/blacklogic-02-format.sh"
+    "bash $SCRIPT_DIR/blacklogic-02-format.sh" \
+    recover_format_udev_settle recover_format_partprobe recover_format_vg_reactivate recover_format_disk_rescan
 case "$LAST_STAGE_STATUS" in
     0) ;;
     20) log "FATAL: Format stopped by the storage guard."; exit 20 ;;
@@ -286,7 +335,8 @@ esac
 # ----- Stage 2.5: Pool Agent -----
 log ">>> Stage 2.5: Pool Agent"
 run_stage "Stage 2.5: Pool Agent" \
-    "bash $SCRIPT_DIR/blacklogic-pool-agent.sh"
+    "bash $SCRIPT_DIR/blacklogic-pool-agent.sh" \
+    recover_pool_vg_activate recover_pool_rescan
 if [ "$LAST_STAGE_STATUS" -eq 20 ]; then
     log "FATAL: Pool agent stopped by the storage guard."
     exit 20
@@ -305,14 +355,18 @@ BOOTSTRAP_URL=https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86
 export BOOTSTRAP_URL
 
 run_stage "Stage 3: Install" \
-    run_install
+    run_install \
+    recover_install_mount_repair recover_install_vg_activate recover_install_udev_settle \
+    recover_install_network_restart_nm recover_install_network_restart_dhcpcd recover_install_network_restart_systemd \
+    recover_install_network_probe recover_install_pkg_refresh recover_install_pkg_repair_critical \
+    recover_install_chroot_rebind
 install_status=$LAST_STAGE_STATUS
 
 case "$install_status" in
     0) ;;
     2) log "Installation canceled or the console input timed out." ;;
     20) log "FATAL: Storage or mount check failed. No automatic disk repair attempted." ;;
-    21) log "FATAL: Bootstrap transport failed. No further retries." ;;
+    21) log "FATAL: Bootstrap transport failed after all network recovery strategies." ;;
     22) log "FATAL: Package setup failed. See the pacman output above; no full installer retry." ;;
     23) log "FATAL: Boot setup failed. See the EFI, initramfs, or GRUB diagnostic above." ;;
     24) log "FATAL: System configuration failed. See the service or configuration diagnostic above." ;;
@@ -323,7 +377,8 @@ esac
 # ----- Stage 4: Aftermath -----
 log ">>> Stage 4: Aftermath"
 run_stage "Stage 4: Aftermath" \
-    "bash $SCRIPT_DIR/blacklogic-04-aftermath.sh"
+    "bash $SCRIPT_DIR/blacklogic-04-aftermath.sh" \
+    recover_aftermath_individual_steps recover_aftermath_pacman_sync recover_aftermath_keep_awake_release
 if [ "$LAST_STAGE_STATUS" -eq 20 ]; then
     log "FATAL: Aftermath stopped by the storage guard."
     exit 20
